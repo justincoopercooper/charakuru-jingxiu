@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+*.blend
+*.blend1
+*.vrm
+*.glb
+*.fbx
+work/
+outputs/
+renders*/
+.DS_Store
+Thumbs.db

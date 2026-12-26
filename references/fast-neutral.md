@@ -1,0 +1,105 @@
+# 四视图批处理与自主闭环指南（头部 + 身体通用）
+
+本指南对应固定脚本 `scripts/multiview_batch.py`（兼 `pass1_shape.py`）与 `scripts/pass2_face_reproject.py`。两者均可在 Blender 4.5 / 5.3+ 后台直接运行（零外部 Python 依赖，仅用 Blender + NumPy），自动兼容 `BLENDER_EEVEE` / `BLENDER_EEVEE_NEXT`。
+
+## 一、Pass 1：四视图同框提取与形体校准（`multiview_batch.py`）
+
+**同时适用于头部与全身/身体建模，覆盖全部提供参考图的视角（`front / left / right / back`，以及可选 `left38 / right38`）。** 一次 Blender 启动完成：多视角渲染（`0° / 90° / -90° / 180°` + `±38°` + 正面灰模）+ 参考图自动前景裁切配准 + 三排同框差值板（`multiview_board.png`）+ **逐视角红热力图质检板（`multiview_diff_board.png`：每行含红/绿状态条 + 参考图 + 对应模型渲染 + 像素误差红热力图）** + 量化报告（`multiview_report.json`，含逐视角 `silhouette_iou / fg_rgb_mae / fg_high_diff_pct` 与 `auto_flags` 自动告警）。
+
+> **重要构图提示**：传入全身/长发参考四视图做轮廓与全视角热力图对比时，**不要传入只拍大头特写的 `camera`（可省略 `camera` 走 `auto_bounds` 全包围盒构图）**，确保渲染构图与参考四视图范围一致，避免比例失配。
+
+```powershell
+& 'E:\steam\steamapps\common\Blender\blender.exe' -b --factory-startup --python-exit-code 1 -P scripts/multiview_batch.py -- work/pass1.json
+```
+
+JSON 示例（路径相对 JSON 所在目录解析，也可填绝对路径）：
+
+```json
+{
+  "blend": "outputs/Char-Raw.blend",
+  "out_dir": "work/pass1",
+  "out_blend": "work/pass1/Char-Pass1.blend",
+  "head": "Head_Mesh",
+  "target_meshes": ["Head_Mesh", "Ribbon_L", "Ribbon_R"],
+  "camera": "Portrait",
+  "render_size": 2048,
+  "samples": 16,
+  "include_oblique": true,
+  "clay_front": true,
+  "consolidate_keys": true,
+  "purge_unused_images": true,
+  "references": {
+    "front": "refs/front.png",
+    "left": "refs/left.png",
+    "right": "refs/right.png",
+    "back": "refs/back.png"
+  }
+}
+```
+
+- **身体四视图核对**：把 `target_meshes` 改为身体及配饰网格名、省略 `camera`（自动按包围盒等比构图），把 `references` 指向全身四视图，即可一次出全身四视图差值板，快速揪出头身比、腰臀宽、袖长、领口与背面裙褶偏差。
+- **形体位移写入**：如需调整轮廓或侧貌深度，可结合 `lida_matchref.py` / `neutral_landmarks.py` 生成有限的 `N×3` 本地坐标位移 `.npy`，通过 `"shape_deltas": [{"name": "Face_Shape", "delta_npy": "face_delta.npy", "value": 1.0}]` 一次性写入（最多 `Face_Shape` 与 `Feature_Fit` 两个键）。
+- **清理膨胀**：设置 `"consolidate_keys": true` 会把历史堆叠的 >2 个形态键精确合并为一个干净的 `Face_Shape`；`"purge_unused_images": true` 会清掉未被引用的旧轮次 8K 备份图。
+
+## 二、Pass 2：高清五官贴图回写与 1:1 眼眉验收（`pass2_face_reproject.py`）
+
+当四视图轮廓与纵深通过、但眼睛/眉毛/睫毛/嘴唇因混元重画发软或出现 UV 裂纹时，**严禁继续拉顶点**，直接跑 Pass 2：
+
+```powershell
+& 'E:\steam\steamapps\common\Blender\blender.exe' -b --factory-startup --python-exit-code 1 -P scripts/pass2_face_reproject.py -- work/pass2.json
+```
+
+JSON 示例（**无需手工预制 `.npy` 掩码**，脚本自动从正面正交相机做 BVH 射线遮挡检测 + 瞳面深度保护）：
+
+```json
+{
+  "blend": "outputs/Char-R7-4K.blend",
+  "out_dir": "work/pass2",
+  "out_blend": "outputs/Char-Neutral-Final.blend",
+  "head": "Head_Mesh",
+  "camera": "Portrait",
+  "target_image": "R6 | Lash return",
+  "reference_image": "refs/front_8k_sr.png",
+  "reference_eyes": [[2450, 2980], [3690, 2980]],
+  "model_eyes": [[1550, 2390], [2530, 2390]],
+  "front_hair_guard_mm": 12.0,
+  "max_normal_angle_deg": 72.0,
+  "ray_step_px": 2,
+  "feather_texels": 4,
+  "reproject_strength": 1.0,
+  "render_size": 4096,
+  "samples": 24,
+  "render_profiles": true,
+  "consolidate_keys": true,
+  "purge_unused_images": true,
+  "eye_board": "eye_1to1_compare.png"
+}
+```
+
+### 关键调参（仅改 JSON，绝不重写脚本）
+- `front_hair_guard_mm`（默认 `12.0`）：相对瞳孔中心深度的前向保护阈值（毫米）。浮在眼眉前方的刘海更靠近相机，会自动被剔除；若刘海贴脸极近仍有极少数发丝被命中，适当调小（如 `6.0`–`8.0`）；若眉骨/眼窝较深导致局部漏投，适当调大（如 `16.0`）。
+- `feature_boxes`（可选）：默认按双瞳距离自动框选左眼+左眉、右眼+右眉、嘴部 3 个区域；既支持简单 `[x0,y0,x1,y1]`，也支持**分框字典格式**独立控深与角度（例如眉毛区用更严的 `front_hair_guard_mm: 5.0` 防刘海串色，耳颊交界用 `front_hair_guard_mm: null, max_normal_angle_deg: 82.0` 覆盖斜向侧脸）：
+  ```json
+  "feature_boxes": [
+    {"name": "left_eye", "box": [1220, 2220, 1890, 2630], "front_hair_guard_mm": 8.0},
+    {"name": "left_brow", "box": [1180, 1980, 1860, 2230], "front_hair_guard_mm": 4.0},
+    {"name": "ears_cheek_L", "box": [780, 2250, 1220, 2950], "front_hair_guard_mm": null, "max_normal_angle_deg": 82.0}
+  ]
+  ```
+- `fill_mask_holes_hops`（默认 `2`）：对正面射线选中的五官三角面执行拓扑内孔闭合（只填补被选中面 2~3 条边夹住的微凹沟/陡峭眼窝壁三角面，绝不向外扩张到头发），彻底消除正面看不出但 `±38°` 斜视露出的竖直裂痕或眼窝斜壁糊边。
+- `uv_seam_inpaint_px`（默认 `1`）：对本次重投影掩码内部被 3~4 邻域包围的 1px 孤立 UV 接缝裂纹自动补色，消除虹膜/眼白微裂纹，绝不外溢。
+- `auto_thin_hair_ink_fade`（默认 `false`，推荐精修刘海时设为 `true`）：自动检测极薄/尖锐发尖（默认相邻面夹角 `> 75°–85°`），将 `ToonInkWidth` 描边权重衰减到 `thin_hair_ink_weight`（推荐 `0.05–0.15`），大外轮廓保持 `1.0`，根除极薄刘海发尖的碎黑锯齿。
+- `reproject_front_bangs`（**默认保持 `false`，严禁盲开**）：仅在 3D 刘海发丝与 2D 原图像素级 100% 重合时才按需开启；若混元 3D 发丝与原图有 2–3mm 错位，开启会把发缝肤色/眉线错投到发片边缘导致 ±38° 侧视发灰。
+- `toon_ink_thickness`（可选）：若 4K 下刘海细尖或眼角有黑锯齿，可同轮微调描边 `SOLIDIFY` 厚度。
+- `face_mask_npy`（可选）：仅在特殊局部需要手动指定多边形布尔数组时才传，平时留空走自动射线。
+
+### 自动正面 + 斜视 1:1 质检输出（所有角色通用）
+- **`face_zones_1to1.png`**：自动按双瞳距离切出 4 行不缩放 1:1 局部板（`left_eye_brow` / `right_eye_brow` / `ears_hairline` / `nose_mouth`），每行 3 列：**`参考图 | 3D 4K 实渲 | 像素差异红热力图`**，最左侧竖条绿=达标、红=告警。
+- **`oblique_1to1_qa.png`**：自动将 3D 双瞳投影到 `±38°` 斜视相机，裁出不缩放 1:1 的左 38° + 右 38° 眼眉特写板，专抓正面隐藏但斜视暴露的虹膜竖纹、眼窝陡壁模糊与刘海背面串色。
+- **`pass2-report.json["zone_metrics"]` & `["auto_flags"]`**：自动记录 4 区域的 `mae / p95 / high_diff_pct` 指标及超标告警和建议调参方向。AI 必须同时核验 `auto_flags`、`face_zones_1to1.png` 与 `oblique_1to1_qa.png`，全部达标再交终版。
+
+## 三、自主闭环执行节奏（单次委托内自动完成，最多 3 轮）
+
+1. **第 1 步（提取与评估）**：跑一次 `multiview_batch.py` 拿到四视图差值板与轮廓 IoU，肉眼同时核对正/左/右/背。若轮廓与纵深已达标，直接跳入 Pass 2；否则计算形变 delta 写回并复验一次。
+2. **第 2 步（五官高清回写 + 自动 4 区域质检）**：跑一次 `pass2_face_reproject.py` 拿到 `face_zones_1to1.png`、`eye_1to1_compare.png`、`pass2-report.json`（含 `auto_flags`）与 4K 正/斜/侧实渲。
+3. **第 3 步（按 `auto_flags` 与热力图内部自检微调）**：AI 必须先读 `pass2-report.json["auto_flags"]` 并查看 `face_zones_1to1.png` 的红热力图与 4K `±38°`。若仍有眉毛/眼皮模糊、耳颊发际糊边、刘海串色、UV 裂纹或描边锯齿，**立即调整 JSON 参数重跑固定脚本一次**（不中途打断用户），确认 5 项视觉标准全部过关后，一次性向用户交付终版包。
