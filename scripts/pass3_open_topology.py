@@ -1413,10 +1413,12 @@ def run_assemble(cfg: dict):
         if locked:
             bv[locked] += dv
 
+    use_proc_front_hair = bool(cfg.get('use_procedural_front_hair', False))
     hair_verts = set()
     for fi in np.flatnonzero(D['front_hair_mask']):
         bf = bm.faces[int(fi)]
-        bf.material_index = front_hair_mat_idx
+        if use_proc_front_hair:
+            bf.material_index = front_hair_mat_idx
         for loop in bf.loops:
             hair_verts.add(loop.vert)
     for v in hair_verts:

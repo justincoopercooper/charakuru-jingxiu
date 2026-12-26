@@ -38,10 +38,10 @@ description: Charakuru 精修全流程技能（原 charakuru-jianmo）：把 Cha
 - **Pass 2（`scripts/pass2_face_reproject.py`）**：内置前向 BVH 射线掩码 + `neutral_texels.lookup` 独占纹素 8K 回写 + `fill_mask_holes_hops=2` 补洞 + `uv_seam_inpaint_px=1`，一次输出 `eye_1to1_compare.png`、`face_zones_1to1.png`、`oblique_1to1_qa.png` 与 `pass2-report.json`（`reproject_front_bangs` 默认关闭防刘海错位串色）。
 - **自检与锁版**：AI 必查 `auto_flags` 与全部 4 张验收图（最多内部迭代 3 轮）；若 `±38°` 斜视暴露混元物理厚睫毛“屋檐”或几何竖痕，不空转死脸贴图，直接锁版中性母版（见 [neutral-gate.md](references/neutral-gate.md)）交由 Pass 3 挖除重构。每次局部修改跑 `scripts/regression_guard.py`（3 秒校验外部顶点位移 `<= 0.5 mm`）。
 
-### 1.3 Pass 3：1.5 分钟 8K 无刘海开窗 + 无限锐利刘海（`scripts/pass3_open_topology.py`）
+### 1.3 Pass 3：1.5 分钟 8K 无刘海开窗 + 连贯超分头发（`scripts/pass3_open_topology.py`）
 - **严禁用 OpenCV 颜色阈值硬抠刘海，也严禁用代码手画假睫毛/圆拱眼皮！**（黑/棕/金/粉/银任意发色全通用）：
   1. **无刘海纯净 4K 脸图（~35 秒）**：用 `gpt-image-playground` / `codex-image2` 对 `face_8k_raw.png` 做 1 次定点去刘海编辑（`--stage prompt`），再跑 `--stage align` 双目亚像素 `ECC` 对齐 + 脸颊肤色增益对齐（上脸用无刘海纯净图，下脸鼻嘴 100% 保留原画 8K）；
-  2. **99.4% 保真流形开窗 + 自动分面 + 无限锐利 2 阶赛璐璐头发（~40 秒）**：保留 99.4% 原头模且外部顶点 `0.0 mm` 零漂移；`Basis` 与 `Face_Shape` 同步增量压平眉/双眼皮凸脊（`<= 4.5 mm`）；焊死同心四边面 `Orbit.R/L` 眼圈与闭合嘴缝；内嵌 `1.35 mm` 极坐标 8K 光滑眼球（排描边）+ `Linear` 睫毛尖透明片；脸皮与 3D 头发分界一律走 `classify_face_vs_hair_by_diff_and_depth`（零坐标框、零发色阈值）；前/侧发采用法线驱动 2 阶赛璐璐 MToon + 紧随 `FrontHair` 槽后的配对 `ToonInk` 描边槽。
+  2. **99.4% 保真流形开窗 + 保留整头连贯发丝贴图（~40 秒）**：保留 99.4% 原头模且外部顶点 `0.0 mm` 零漂移；`Basis` 与 `Face_Shape` 同步增量压平眉/双眼皮凸脊（`<= 4.5 mm`）；焊死同心四边面 `Orbit.R/L` 眼圈与闭合嘴缝；内嵌 `1.35 mm` 极坐标 8K 光滑眼球（排描边）+ `Linear` 睫毛尖透明片；脸皮区域赋予 `Front8K | Seamless InnerFace`，**前/侧发默认保留整颗头从头顶到刘海发梢 100% 连贯的超分原发丝贴图（`slot 0`）+ 尖端细描边降权，禁止默认把局部刘海替换成无发丝纯色块（`use_procedural_front_hair` 默认关闭，彻底根除刘海横向矩形拼接断层）**。
 
 ### 1.4 Pass 4：~1 分钟一键 VRoid 切向滑移表情 + 水密唇腔 + `<100 MB` 无损瘦身（`scripts/pass4_expressions.py`）
 - **唯一锁定主力表情脚本**：`python scripts/pass4_expressions.py --config <pass3_job.json> --prefix pass4_v1 --boards`（详见 [expressions.md](references/expressions.md)）。
