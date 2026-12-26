@@ -1,6 +1,6 @@
 # charakuru-jingxiu
 
-**Charakuru 精修全流程技能**（原 `charakuru-jianmo`）：融合 **3d-jianmo**（8K 超分四视图、混元 500k 高模、全视角精修、赛璐璐 Toon 美化）与 **Charakuru**（工作台、51 骨绑骨、物理、VRM 1.0 导出），按四关独立锁版推进。
+**Charakuru 精修全流程技能**（原 `charakuru-jianmo`）：融合 **3d-jianmo**（8K 超分四视图、混元 500k 高模、全视角精修、赛璐璐 Toon 美化）与 **Charakuru**（工作台、VRM 1.0 标准人型绑骨、物理、VRM 1.0 导出），按四关独立锁版推进。
 
 ## 四关流水线（跨角色通用）
 
@@ -13,7 +13,7 @@
 3. **第 3 关：头身无损衔接与配饰装配**（`references/body-rig-vrm.md`）
    - 保留头身原生材质（转 MToon 走 Cycles `EMIT` 无损烘焙，`0°` 误差 `MAE <= 5/255`），仅补挂缺失独立小件（四视图对齐 + `lida_accessory_fit.py` 贴合），优先工作台手动对齐颈口，并以低频平滑位移场整体拨开后背与耳侧袖口穿模长发，`compress=True` 保存锁版。
 4. **第 4 关：开源绑骨、物理与 `<100 MB` VRM 1.0 交付**（`references/body-rig-vrm.md`）
-   - 复用 Charakuru 51 骨底座表面投权至 500k 原身（含零权重自动补权；13 组表情原样保留），配合 `3d-jianmo` 30 指与裙摆防穿模、SpringBone 物理、13 组 `VRMC_vrm` 1.0 映射与 `<100 MB` 压缩导出，5 动作与实机表情验收后同步回工作台。
+   - 复用 Charakuru VRM 1.0 标准人型骨架表面投权至 500k 原身（含零权重自动补权；13 组表情原样保留），配合 `3d-jianmo` 30 指与裙摆防穿模、SpringBone 物理、13 组 `VRMC_vrm` 1.0 映射与 `<100 MB` 压缩导出，5 动作与实机表情验收后同步回工作台。
 
 ## 目录结构
 
