@@ -1262,9 +1262,9 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
             # V5: Relaxed graceful anime closed-eye arc (︶):
             # - Smoothly sits at ~76% down with gentle curve (no steep U-bowl hook at inner corner!)
             # - Outer wing glides cleanly downward WITH the closed lash arc so there is ZERO hollow V-fork!
-            arc_blink = 0.28 * lm['H_max'] * (np.sin(PI * u_c) ** 0.82)
-            # Slightly lower inner & outer endpoints subtly (+6% H_max) so inner corner flows organically
-            end_relax = 0.06 * lm['H_max']
+            arc_blink = 0.22 * lm['H_max'] * (np.sin(PI * u_c) ** 0.95)
+            # Slightly lower inner & outer endpoints subtly (+5% H_max) so inner corner flows organically
+            end_relax = 0.05 * lm['H_max']
             y_close = y_chord + end_relax + arc_blink
             # Full-width airtight overlap including outer-corner wing collapse (eliminates hollow triangle!)
             seam_w = 0.22 + 0.78 * (np.sin(PI * u_c) ** 0.30)
@@ -1332,10 +1332,10 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         if (not is_collar) and (mode in ('blink', 'happy')):
             # Compress lash thickness smoothly: at yi=yt -> extra_dn=0; at yi=y_lt -> extra_dn=(1 - keep_r)*(yt - y_lt)
             # So y_lt drops closer to yt_new, halving the visible dark lash stroke while stretching pure skin above y_lt!
-            keep_r = 0.48 if mode == 'blink' else 0.44
+            keep_r = 0.32 if mode == 'blink' else 0.30
             lash_h = np.maximum(0.0, yt - y_lt)
-            # Taper compression smoothly across the full eye width (including outer wing!)
-            comp_env = 0.35 + 0.65 * (np.sin(PI * u_c) ** 0.35)
+            # Taper compression evenly across full eye width including inner/outer corners for delicate anime linework
+            comp_env = 0.65 + 0.35 * (np.sin(PI * u_c) ** 0.35)
             extra_at_ylt = (1.0 - keep_r) * lash_h * comp_env
             dy_up_base = np.zeros_like(yi)
             # Inside lash band [y_lt..yt]: linear compression from extra_at_ylt at y_lt to 0 at yt (and 0 below yt)
