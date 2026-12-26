@@ -15,9 +15,9 @@
    - 色彩管理设为 `Standard`（非 `AgX`）。
    - 若原始身体底图为有损 JPG 或近看发糊，先用 `scripts/sr_views.py` 做本机 Real-ESRGAN 动漫超分并存为无损 4K PNG。
    - 直接对照超分后的身体四视图参考图，对身体 BaseColor 底图本身做白平衡、亮度与饱和度校准（使布料明度、金边与肤色对齐参考图与第 1 关头模色温；必要时对正面重点花纹/金边做局部高清回写）。
-   - 调用 `3d-jianmo/scripts/lida_model_toon.py`：亮面阶固定 `#FFFFFF`（正面主体阈值 `<= 0.25` 直接 1:1 透传已校准底图），从参考图对应部位吸取柔和暗部阴影色与细描边色；颈部（顶端）与双手（T-pose 两端）按几何位置优先锁定为 `skin`，并按第 1 关脸颊肤色均值校准明度与暖色调（确保手部与脸/颈肤色一致不发白），其余布料/金属再按色相分区。
+   - 调用 `3d-jianmo/scripts/lida_model_toon.py`：亮面阶固定 `#FFFFFF`（正面主体阈值 `<= 0.25` 直接 1:1 透传已校准底图），从参考图对应部位吸取柔和暗部阴影色与细描边色；颈部（顶端）与双手（袖口外侧）按几何位置优先锁定为 `skin`，并按**亮面 85% 分位像素**对齐第 1 关脸颊亮面肤色（避免指缝阴影拉低均值导致手背发白），其余布料/金属再按色相分区。
 4. **验收与锁版**：
-   - 输出「身体参考图 vs 美化前 vs 美化后」对比板、美化后正/左/右/背四视图与胸口/裙摆 1:1 细节特写，经 `view_image` 复核并由用户确认与头模画风统一后，封存身体母版。
+   - 输出「身体参考图 vs 美化前 vs 美化后」对比板、美化后正/左/右/背四视图与胸口/裙摆/手部 1:1 细节特写，经 `view_image` 复核（确认手部与脸部肤色一致）并由用户确认与头模画风统一后，封存身体母版。
 
 ---
 
@@ -44,7 +44,7 @@
    - 以 Charakuru 工作台（`D:\charakuru`）的 VRM 1.0 标准人型骨架（双臂纯 X 轴水平 T-pose，按底座实际骨数自动映射全部存在的人型骨，含 `upperChest`、`toes` 与大拇指 `Metacarpal/Proximal/Distal`）为底座，通过表面最近邻投射将权重传递到 500k 原身，并清理身体网格上的眼骨残权；若个别小骨（如手指/拇指）出现 `0` 权重，直接在 Blender 内按骨段半径局部距离分配权重并归一化复验。
    - 将第 1 关头模整颗绑给 `Head` 骨、`OpenTopo | Globe.L/R` 绑给 `LeftEye / RightEye` 骨、领结等胸口小件绑给 `upperChest` 骨；Blender/VRM 先算 Shape Keys 再叠骨骼，13 组表情自动完整保留。
 2. **手指、裙摆与 SpringBone 物理**：
-   - 使用 `3d-jianmo` 脚本（`lida_hand_rig.py`、`lida_joint_check.py`、`lida_penetration_check.py`、`lida_cloth_fit.py`）校准 30 指握拳并清理手臂与裙摆串权。
+   - 直接沿用底座投射的 30 指权重与骨段半径 0 权重局部补权（仅当底座无指骨时才调用 `lida_hand_rig.py`），配合 `lida_joint_check.py`、`lida_penetration_check.py`、`lida_cloth_fit.py` 清理手臂与裙摆串权。
    - 使用 `lida_spring_build.py` / `lida_spring_check.py` 或 Charakuru `spring-setup.py` 为长发、刘海、裙摆、飘带配置 SpringBone 及躯干/肩部/大腿碰撞体。
 3. **VRM 1.0 表情映射与 `<100 MB` 导出**：
    - 映射 13 组 `VRMC_vrm` 1.0 Expressions（配置 `overrideBlink / overrideMouth` 互斥）。
