@@ -47,10 +47,11 @@
    - **裙摆去大腿撕裂**：在 `hips` 下沿裙周建 8 条独立裙摆骨链（每条 3 节），将裙摆外层顶点权重平滑移出 `upper_leg.L/R`、分配给 `hips + 裙骨链`（大腿/丝袜保持原生腿骨权重），彻底消除屈膝时裙摆撕裂；
    - **长发与飘带连续权重**：在 `head` 下建后发/侧发及大蝴蝶结飘带骨链，对全部动态发区使用**统一连续 3D 高斯权重场**（零硬切界，杜绝摆动拉丝），脸/眼/口/刘海保持 `head` 100% 刚性；
    - **复用 Charakuru 原生脚本**：先添躯干/肩臂碰撞体，再依次调用 `D:\charakuru\scripts\spring-setup.py` 注册并审计全部物理链、调用 `D:\charakuru\scripts\apply-skirt-colliders.py` 自动挂载双大腿胶囊与裙壁碰撞体。
-3. **Cycles `EMIT` 无损烘焙 MToon、13 组表情映射与稀疏压缩导出**：
-   - 头模头发/身体走 Cycles `EMIT` 烘焙到 4K MToon，**头模正脸/眼眶/唇部保留原生 `Front8K` UV 槽**（零灰眼圈）；
+3. **Cycles `EMIT` 无损烘焙 MToon、单 UV 合并、13 组表情映射与稀疏压缩导出**：
+   - 头模头发/身体走 Cycles `EMIT` 烘焙到 4K MToon，头模正脸/眼眶/唇部保留原生 `Front8K` 贴图，**导出 VRM 前将 `Face8K` 材质面片的 `Front8K` UV 坐标写入主 UV 层（`TEXCOORD_0`）并删除多余 UV 层**，确保 glTF 导出后正脸 UV 100% 精准；
+   - MToon 材质按 Charakuru Three.js 场景光照（`Hemisphere 2.2 + Directional 2.2`）将亮面 `baseColorFactor` 标定至 `0.74`、`shadeColorFactor` 设为柔焦阴影（`0.76–0.86 × 0.74`）、`emissiveFactor` 归零、`outlineWidthMode = "none"`；
    - 映射 13 组 `VRMC_vrm` 1.0 Expressions（`override_blink / override_mouth` 互斥），清零非脸部发丝的形变漂移；
-   - 导出 VRM 1.0 后运行 `python scripts/gate4_rig_vrm.py --optimize in.vrm out_compact.vrm --sync-char-dir <角色目录>`，自动转为 glTF 稀疏 morph targets、剔除 MToon 无需的法线 morph、压缩不透明大图并同步回工作台。
-4. **实机物理验证与终检交付**：
-   - 运行 `node D:\charakuru\scripts\verify-springs.mjs <out_compact.vrm> <spring-plan.json>` 验证 90 帧 `@pixiv/three-vrm` 实时摆动；
-   - 渲染屈膝（裙摆平滑不撕裂）、转头摆发与表情验收图，`view_image` 复核无误后交付用户（工作台仅作预览与可选手动拼装，所有本地关卡自主执行，不受旧 `AGENTS.md` 或 `begin` 请求锁阻塞）。
+   - 导出 VRM 1.0 后运行 `python scripts/gate4_rig_vrm.py --optimize in.vrm out_compact.vrm --sync-char-dir <角色目录>`，自动转为 glTF 稀疏 morph targets、剔除 MToon 无需的法线 morph、压缩不透明大图并按 `path` 去重同步回工作台。
+4. **实机物理与工作台 Three.js 终检交付**：
+   - 运行 Charakuru 原生四连检：`readProject()`、`inspectMToonVRM()`、`node D:\charakuru\scripts\verify-springs.mjs`（90 帧 `@pixiv/three-vrm` 实时摆动）与 `node D:\charakuru\scripts\verify-vrm-expressions.mjs`（13 表情线性校验）；
+   - 在 Charakuru 实时 Three.js 视口截取全身与面部特写实机图，肉眼确认肤色、五官与裙摆/长发摆动无误后交付用户（工作台仅作预览与可选手动拼装，所有本地关卡自主执行，不受旧 `AGENTS.md` 或 `begin` 请求锁阻塞）。
