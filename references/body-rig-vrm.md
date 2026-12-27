@@ -42,7 +42,7 @@
 
 1. **骨架底座与权重传递**：
    - 以 Charakuru 工作台（`D:\charakuru`）的 VRM 1.0 标准人型骨架（双臂纯 X 轴水平 T-pose，按底座实际骨数自动映射全部存在的人型骨，含 `upperChest`、`toes` 与大拇指 `Metacarpal/Proximal/Distal`）为底座，通过表面最近邻投射将权重传递到 500k 原身，并清理身体网格上的眼骨残权；若个别小骨（如手指/拇指）出现 `0` 权重，直接在 Blender 内按骨段半径局部距离分配权重并归一化复验。
-   - 将第 1 关头模整颗绑给 `Head` 骨、`OpenTopo | Globe.L/R` 绑给 `LeftEye / RightEye` 骨、领结等胸口小件绑给 `upperChest` 骨；Blender/VRM 先算 Shape Keys 再叠骨骼，13 组表情自动完整保留。
+   - 将第 1 关头模整颗绑给 `Head` 骨、`OpenTopo | Globe.L/R` 绑给 `LeftEye / RightEye` 骨；**领结等贴身小件自动采样背后身体表面的骨骼权重**（杜绝转头/低头悬空）；对双手做**逐指独立权重隔离**（每根手指仅保留自身指骨链与同侧 `hand.L/R` 权重，清零相邻手指串扰与非手部杂权重，强校验 `zero_weight == 0 && cross_finger_bleed == 0 && stray_non_hand_spikes == 0`）；Blender/VRM 先算 Shape Keys 再叠骨骼，13 组表情自动完整保留。
 2. **独立裙摆/长发/飘带物理骨链与 Charakuru 原生碰撞体**：
    - **裙摆去大腿撕裂**：在 `hips` 下沿裙周建 8 条独立裙摆骨链（每条 3 节），将裙摆外层顶点权重平滑移出 `upper_leg.L/R`、分配给 `hips + 裙骨链`（大腿/丝袜保持原生腿骨权重），彻底消除屈膝时裙摆撕裂；
    - **长发与飘带连续权重**：在 `head` 下建后发/侧发及大蝴蝶结飘带骨链，对全部动态发区使用**统一连续 3D 高斯权重场**（零硬切界，杜绝摆动拉丝），脸/眼/口/刘海保持 `head` 100% 刚性；
