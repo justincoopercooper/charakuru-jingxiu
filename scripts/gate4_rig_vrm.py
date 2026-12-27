@@ -182,16 +182,43 @@ def optimize_vrm(in_vrm, out_vrm, sparse_eps=5e-5, max_tex_dim=4096, jpeg_q=92):
     gltf["buffers"] = [{"byteLength": len(new_bin)}]
 
     # Sanitize MToon materials for Three.js / @pixiv/three-vrm parity with Charakuru:
-    # 1) Clear bogus [1,1,1] emissiveFactor when no emissiveTexture is bound (prevents full-body white bleach).
-    # 2) Disable inverted-hull outlines on high-poly meshes (prevents cheek/jaw black speckles & slashes).
+    # 1) Clear bogus [1,1,1] emissiveFactor when no emissiveTexture is bound.
+    # 2) Disable inverted-hull outlines on high-poly meshes.
+    # 3) Keep hue-preserving shadeColorFactor on solid-color accessories & warm anime-flat face shading.
     for mat in gltf.get("materials", []):
         if "emissiveTexture" not in mat:
             mat["emissiveFactor"] = [0.0, 0.0, 0.0]
         mt = mat.get("extensions", {}).get("VRMC_materials_mtoon")
-        if mt:
-            mt["outlineWidthMode"] = "none"
-            mt["outlineWidthFactor"] = 0.0
-            mt["giEqualizationFactor"] = 1.0
+        if not mt:
+            continue
+        pbr = mat.setdefault("pbrMetallicRoughness", {})
+        has_tex = "baseColorTexture" in pbr
+        nl = mat.get("name", "").lower()
+        mt["outlineWidthMode"] = "none"
+        mt["outlineWidthFactor"] = 0.0
+        mt["giEqualizationFactor"] = 0.95
+        mt["shadingToonyFactor"] = 0.85
+        if has_tex:
+            if "face" in nl or "globe" in nl:
+                bf = pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
+                g = min(bf[0], 0.80)
+                pbr["baseColorFactor"] = [g, g, g, bf[3] if len(bf) > 3 else 1.0]
+                mt["shadeColorFactor"] = [round(g * 0.96, 4), round(g * 0.88, 4), round(g * 0.88, 4)]
+                mt["shadingShiftFactor"] = -0.38
+            elif "lash" not in nl:
+                bf = pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
+                g = min(bf[0], 0.78)
+                pbr["baseColorFactor"] = [g, g, g, bf[3] if len(bf) > 3 else 1.0]
+                mt["shadeColorFactor"] = [round(g * 0.88, 4), round(g * 0.88, 4), round(g * 0.94, 4)]
+                mt["shadingShiftFactor"] = -0.25
+        else:
+            bf = pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
+            mt["shadeColorFactor"] = [
+                round(bf[0] * 0.86, 4),
+                round(bf[1] * 0.80, 4),
+                round(bf[2] * 0.78, 4),
+            ]
+            mt["shadingShiftFactor"] = -0.30
 
     write_glb(out_vrm, gltf, new_bin)
     print(f"VRM_OPTIMIZE_OK: {os.path.getsize(in_vrm)/1048576:.2f} MB -> {os.path.getsize(out_vrm)/1048576:.2f} MB ({out_vrm})")
