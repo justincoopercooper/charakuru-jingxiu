@@ -181,6 +181,12 @@ def optimize_vrm(in_vrm, out_vrm, sparse_eps=5e-5, max_tex_dim=4096, jpeg_q=92):
     gltf["bufferViews"] = new_bvs
     gltf["buffers"] = [{"byteLength": len(new_bin)}]
 
+    # Ensure trilinear mipmapping (LINEAR_MIPMAP_LINEAR = 9987) on all samplers so 4K anime lines
+    # (thin eyebrows, eyelashes, gold trim) never alias into broken dashes or random dark dots in WebGL.
+    for s in gltf.get("samplers", []):
+        s["magFilter"] = 9729
+        s["minFilter"] = 9987
+
     # Sanitize MToon materials for Three.js / @pixiv/three-vrm parity with Charakuru:
     # 1) Clear bogus [1,1,1] emissiveFactor when no emissiveTexture is bound.
     # 2) Disable inverted-hull outlines on high-poly meshes.
