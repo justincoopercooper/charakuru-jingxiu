@@ -197,7 +197,17 @@ def sync_vrm_to_charakuru(vrm_path, char_dir):
     if not bak.exists():
         shutil.copy2(pj, bak)
     pd = json.loads(pj.read_text(encoding="utf-8"))
-    docs = [x for x in pd.get("documents", []) if x.get("sha256") != sha]
+    seen_paths = {}
+    docs = []
+    for x in pd.get("documents", []):
+        p_key = x.get("path")
+        if p_key == dst_rel or x.get("sha256") == sha:
+            continue
+        if p_key in seen_paths:
+            docs[seen_paths[p_key]] = x
+        else:
+            seen_paths[p_key] = len(docs)
+            docs.append(x)
     docs.append({"path": dst_rel, "sha256": sha, "filename": Path(vrm_path).name})
     pd["documents"] = docs
     now = datetime.datetime.utcnow().isoformat() + "Z"
