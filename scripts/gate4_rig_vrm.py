@@ -180,6 +180,19 @@ def optimize_vrm(in_vrm, out_vrm, sparse_eps=5e-5, max_tex_dim=4096, jpeg_q=92):
 
     gltf["bufferViews"] = new_bvs
     gltf["buffers"] = [{"byteLength": len(new_bin)}]
+
+    # Sanitize MToon materials for Three.js / @pixiv/three-vrm parity with Charakuru:
+    # 1) Clear bogus [1,1,1] emissiveFactor when no emissiveTexture is bound (prevents full-body white bleach).
+    # 2) Disable inverted-hull outlines on high-poly meshes (prevents cheek/jaw black speckles & slashes).
+    for mat in gltf.get("materials", []):
+        if "emissiveTexture" not in mat:
+            mat["emissiveFactor"] = [0.0, 0.0, 0.0]
+        mt = mat.get("extensions", {}).get("VRMC_materials_mtoon")
+        if mt:
+            mt["outlineWidthMode"] = "none"
+            mt["outlineWidthFactor"] = 0.0
+            mt["giEqualizationFactor"] = 1.0
+
     write_glb(out_vrm, gltf, new_bin)
     print(f"VRM_OPTIMIZE_OK: {os.path.getsize(in_vrm)/1048576:.2f} MB -> {os.path.getsize(out_vrm)/1048576:.2f} MB ({out_vrm})")
 
