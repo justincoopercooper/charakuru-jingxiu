@@ -271,16 +271,155 @@ def sync_vrm_to_charakuru(vrm_path, char_dir):
     print(f"CHARAKURU_SYNC_OK: {dst_rel} (rev={pd['revision']})")
 
 
+def audit_vrm(vrm_path, vrma_dir=None):
+    """Unified 5-layer self-audit: Rendering/MToon, Hand Rig & Fused-Finger Check, Rest-Pose Colliders, Expressions, 60Hz Multi-VRMA."""
+    import subprocess
+    gltf, bin_data = read_glb(vrm_path)
+    nodes = gltf.get("nodes", [])
+    accs = gltf.get("accessors", [])
+    bvs = gltf.get("bufferViews", [])
+    issues = []
+
+    # [1/5] Rendering & MToon
+    bad_em = [m.get("name") for m in gltf.get("materials", []) if "emissiveTexture" not in m and any(v > 0.01 for v in m.get("emissiveFactor", [0, 0, 0]))]
+    bad_ol = [m.get("name") for m in gltf.get("materials", []) if m.get("extensions", {}).get("VRMC_materials_mtoon", {}).get("outlineWidthMode", "none") != "none"]
+    bad_mip = [i for i, s in enumerate(gltf.get("samplers", [])) if s.get("minFilter") != 9987]
+    if bad_em: issues.append(f"Rendering: non-zero emissiveFactor on {len(bad_em)} mats")
+    if bad_ol: issues.append(f"Rendering: inverted-hull outline enabled on {len(bad_ol)} mats")
+    if bad_mip: issues.append(f"Rendering: samplers missing trilinear mipmaps (minFilter!=9987): {bad_mip}")
+    print(f"[1/5 Rendering] emissive_err={len(bad_em)} outline_err={len(bad_ol)} mipmap_err={len(bad_mip)}")
+
+    # [2/5] Hands & Rigging (zero-weight, cross-finger bleed, stray non-hand spikes, distal/inter fused finger bridges)
+    FINGERS = ("thumb", "index", "middle", "ring", "little")
+    def read_acc(ai):
+        a = accs[ai]; bv = bvs[a["bufferView"]]
+        off = bv.get("byteOffset", 0) + a.get("byteOffset", 0)
+        dt = {5126: np.float32, 5125: np.uint32, 5123: np.uint16, 5121: np.uint8}[a["componentType"]]
+        cols = {"VEC4": 4, "VEC3": 3, "SCALAR": 1}[a["type"]]
+        arr = np.frombuffer(bin_data, dtype=dt, count=a["count"] * cols, offset=off)
+        return arr.reshape(-1, cols) if cols > 1 else arr
+
+    zero_w = cross_bleed = stray_spikes = fused_shaft = 0
+    if gltf.get("skins"):
+        jnames = [nodes[ni].get("name", "") for ni in gltf["skins"][0]["joints"]]
+        for m in gltf.get("meshes", []):
+            for pr in m.get("primitives", []):
+                attrs = pr.get("attributes", {})
+                if "JOINTS_0" not in attrs or "WEIGHTS_0" not in attrs:
+                    continue
+                J = read_acc(attrs["JOINTS_0"]); W = read_acc(attrs["WEIGHTS_0"])
+                v_f = [None] * len(J); v_shaft = [False] * len(J)
+                for vi in range(len(J)):
+                    ws = W[vi]; js = J[vi]
+                    if ws.sum() < 0.95: zero_w += 1
+                    active = [(jnames[js[k]], float(ws[k])) for k in range(4) if ws[k] > 1e-4]
+                    fa = [n for n, _ in active if any(f in n.lower() for f in FINGERS)]
+                    if not fa: continue
+                    kinds = {next(f for f in FINGERS if f in n.lower()) for n in fa}
+                    if len(kinds) > 1: cross_bleed += 1
+                    if any(not any(f in n.lower() for f in FINGERS) and not n.startswith("hand.") for n, _ in active):
+                        stray_spikes += 1
+                    dom = jnames[js[int(np.argmax(ws))]].lower()
+                    for f in FINGERS:
+                        if f in dom:
+                            v_f[vi] = f"{f}.{'L' if dom.endswith('.l') else 'R'}"
+                            v_shaft[vi] = ("distal" in dom or "intermediate" in dom)
+                            break
+                if "indices" in pr:
+                    IDX = read_acc(pr["indices"]).reshape(-1, 3)
+                    for a, b_i, c in IDX:
+                        fs = {v_f[a], v_f[b_i], v_f[c]} - {None}
+                        if len(fs) > 1 and (v_shaft[a] or v_shaft[b_i] or v_shaft[c]):
+                            fused_shaft += 1
+    if zero_w: issues.append(f"Rig: {zero_w} unweighted vertices")
+    if cross_bleed: issues.append(f"Hands: {cross_bleed} cross-finger weight bleed vertices")
+    if stray_spikes: issues.append(f"Hands: {stray_spikes} stray non-hand spike vertices")
+    if fused_shaft > 20: issues.append(f"Hands: {fused_shaft} fused distal/intermediate finger bridge tris (graft open-finger hand!)")
+    print(f"[2/5 Hands&Rig] zero_w={zero_w} cross_bleed={cross_bleed} stray_spikes={stray_spikes} fused_shaft_tris={fused_shaft}")
+
+    # [3/5] Rest-Pose Collider Overlap Check
+    sb = gltf.get("extensions", {}).get("VRMC_springBone", {})
+    rest_overlaps = 0
+    if sb:
+        cols = sb.get("colliders", []); cgs = sb.get("colliderGroups", [])
+        parent = {c: i for i, n in enumerate(nodes) for c in n.get("children", [])}
+        def qmul(q1, q2):
+            x1,y1,z1,w1=q1; x2,y2,z2,w2=q2
+            return [w1*x2+x1*w2+y1*z2-z1*y2, w1*y2-x1*z2+y1*w2+z1*x2, w1*z2+x1*y2-y1*x2+z1*w2, w1*w2-x1*x2-y1*y2-z1*z2]
+        def qrot(q, v):
+            x,y,z,w=q; vx,vy,vz=v
+            tx=2*(y*vz-z*vy); ty=2*(z*vx-x*vz); tz=2*(x*vy-y*vx)
+            return [vx+w*tx+y*tz-z*ty, vy+w*ty+z*tx-x*tz, vz+w*tz+x*ty-y*tx]
+        wp_c, wr_c = {}, {}
+        def get_w(i):
+            if i in wp_c: return wp_c[i], wr_c[i]
+            n=nodes[i]; t=n.get("translation",[0,0,0]); r=n.get("rotation",[0,0,0,1])
+            if i in parent:
+                pp,pr=get_w(parent[i]); rt=qrot(pr,t)
+                wp,wr=[pp[k]+rt[k] for k in range(3)], qmul(pr,r)
+            else: wp,wr=t,r
+            wp_c[i],wr_c[i]=wp,wr; return wp,wr
+        for sp in sb.get("springs", []):
+            cg_cols = [ci for cgi in sp.get("colliderGroups", []) for ci in cgs[cgi]["colliders"]]
+            for j in sp.get("joints", []):
+                jp = np.array(get_w(j["node"])[0]); hr = j.get("hitRadius", 0.02)
+                for ci in cg_cols:
+                    c = cols[ci]; cp, cr = get_w(c["node"]); sh = c.get("shape", {})
+                    if "sphere" in sh:
+                        sc = np.array(cp) + np.array(qrot(cr, sh["sphere"]["offset"]))
+                        if float(np.linalg.norm(jp - sc)) < sh["sphere"]["radius"] + hr - 0.002:
+                            rest_overlaps += 1
+                    elif "capsule" in sh:
+                        p0 = np.array(cp) + np.array(qrot(cr, sh["capsule"]["offset"]))
+                        p1 = np.array(cp) + np.array(qrot(cr, sh["capsule"]["tail"]))
+                        seg = p1 - p0; l2 = float(np.dot(seg, seg))
+                        u = 0.0 if l2 < 1e-9 else float(np.clip(np.dot(jp - p0, seg) / l2, 0.0, 1.0))
+                        if float(np.linalg.norm(jp - (p0 + u * seg))) < sh["capsule"]["radius"] + hr - 0.002:
+                            rest_overlaps += 1
+    if rest_overlaps: issues.append(f"Colliders: {rest_overlaps} rest-pose penetrations")
+    print(f"[3/5 Colliders] springs={len(sb.get('springs',[]))} colliders={len(sb.get('colliders',[]))} rest_overlaps={rest_overlaps}")
+
+    # [4/5] Expressions (via Charakuru native verifier if installed)
+    expr_js = Path(r"D:\charakuru\scripts\verify-vrm-expressions.mjs")
+    if expr_js.exists():
+        r = subprocess.run(["node", str(expr_js), str(vrm_path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            issues.append(f"Expressions: verify-vrm-expressions.mjs failed ({r.stderr.strip()[:120]})")
+        else:
+            print(f"[4/5 Expressions] PASS (verify-vrm-expressions.mjs OK)")
+
+    # [5/5] 60Hz Multi-VRMA Physics Audit
+    audit_js = Path(__file__).with_name("audit_vrma_physics.mjs")
+    if vrma_dir and audit_js.exists():
+        r = subprocess.run(["node", str(audit_js), str(vrm_path), str(vrma_dir)], capture_output=True, text=True)
+        print(f"[5/5 Multi-VRMA 60Hz]\n{r.stdout.strip()}")
+        if r.returncode != 0:
+            issues.append("Physics: one or more VRMA clips flagged COLLAPSE/SNAP/FROZEN")
+
+    if issues:
+        print("SELF_AUDIT_FAIL:")
+        for it in issues:
+            print("  -", it)
+        sys.exit(2)
+    print("SELF_AUDIT_PASS: ALL GATES GREEN")
+
+
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--optimize", nargs=2, metavar=("IN_VRM", "OUT_VRM"), help="Losslessly compress VRM 1.0")
     parser.add_argument("--sync-char-dir", type=str, default=None, help="Optional Charakuru character directory to sync")
+    parser.add_argument("--audit", type=str, default=None, help="Run unified 5-layer self-audit on a VRM 1.0 file")
+    parser.add_argument("--vrma-dir", type=str, default=None, help="Directory of .vrma clips for 60Hz physics audit")
     args = parser.parse_args(argv)
     if args.optimize:
         optimize_vrm(args.optimize[0], args.optimize[1])
         if args.sync_char_dir:
             sync_vrm_to_charakuru(args.optimize[1], args.sync_char_dir)
+        if args.audit is None and args.vrma_dir:
+            audit_vrm(args.optimize[1], args.vrma_dir)
+    elif args.audit:
+        audit_vrm(args.audit, args.vrma_dir)
     else:
         parser.print_help()
 

@@ -46,7 +46,7 @@
 2. **独立裙摆/长发/飘带物理骨链与 Charakuru 原生碰撞体**：
    - **裙摆去大腿撕裂**：在 `hips` 下沿裙周建 8 条独立裙摆骨链（每条 3 节），将裙摆外层顶点权重平滑移出 `upper_leg.L/R`、分配给 `hips + 裙骨链`（大腿/丝袜保持原生腿骨权重），彻底消除屈膝时裙摆撕裂；
    - **长发与飘带连续权重**：在 `head` 下建后发/侧发及大蝴蝶结飘带骨链，对全部动态发区使用**统一连续 3D 高斯权重场**（零硬切界，杜绝摆动拉丝），脸/眼/口/刘海保持 `head` 100% 刚性；
-   - **复用 Charakuru 原生脚本**：先添躯干/肩臂碰撞体，再依次调用 `D:\charakuru\scripts\spring-setup.py` 注册并审计全部物理链、调用 `D:\charakuru\scripts\apply-skirt-colliders.py` 自动挂载双大腿胶囊与裙壁碰撞体。
+   - **复用 Charakuru 原生脚本**：先添躯干/肩臂碰撞体（`HairBackColliders` 与 `HairSideColliders` 独立分组），再依次调用 `D:\charakuru\scripts\spring-setup.py` 与 `D:\charakuru\scripts\apply-skirt-colliders.py`；长裙角色额外在 `Skirt/legs` 补齐 `lower_leg.L/R` 小腿胶囊与侧裙 `ArmSkirtColliders` 前臂/手部碰撞体，防止大动作屈膝小腿/脚尖穿裙与摆臂穿裙。
 3. **Cycles `EMIT` 无损烘焙 MToon、单 UV 合并、13 组表情映射与稀疏压缩导出**：
    - 头模头发/身体走 Cycles `EMIT` 烘焙到 4K MToon，头模正脸/眼眶/唇部保留原生 `Front8K` 贴图，**导出 VRM 前将 `Face8K` 材质面片的 `Front8K` UV 坐标写入主 UV 层（`TEXCOORD_0`）并删除多余 UV 层**，确保 glTF 导出后正脸 UV 100% 精准；
    - MToon 材质按 Charakuru Three.js 场景光照（`Hemisphere 2.2 + Directional 2.2`）将亮面 `baseColorFactor` 标定至 `0.74`、`shadeColorFactor` 设为柔焦阴影（`0.76–0.86 × 0.74`）、`emissiveFactor` 归零、`outlineWidthMode = "none"`；
@@ -54,5 +54,5 @@
    - 导出 VRM 1.0 后运行 `python scripts/gate4_rig_vrm.py --optimize in.vrm out_compact.vrm --sync-char-dir <角色目录>`，自动转为 glTF 稀疏 morph targets、剔除 MToon 无需的法线 morph、压缩不透明大图并按 `path` 去重同步回工作台。
 4. **实机物理与工作台 Three.js 终检交付**：
    - 导出前确保所有物理骨链的静态初始节点与绑定碰撞体保持正间隙（`dist >= radius + hitRadius + 0.006 m`，零初始穿插），阻尼 `dragForce = 0.72–0.78`、刚度根部高末端渐降，防止急蹲/急跳时 Verlet 物理 180° 翻转坍缩；
-   - 运行 Charakuru 原生校验与多动作自动化审计：`readProject()`、`inspectMToonVRM()`、`node D:\charakuru\scripts\verify-vrm-expressions.mjs`（13 表情线性校验）以及 `node scripts/audit_vrma_physics.mjs <out_compact.vrm> <vrma_dir>`（对全部 `.vrma` 动作按 60 Hz 逐帧检测每条物理链的最大摆角、瞬跳与冻结，替代只看单帧）；
-   - 在 Charakuru 实时 Three.js 视口截取多角度全身与面部特写实机图复核无误后交付用户（若需 60 FPS 轻量化，须在第 1/2 关投 4K 贴图**之前**使用 4–6 万面干净重拓扑网格 `head-ret` / `body-ret`，不在第 4 关事后硬减面）。
+   - **手部拓扑前置门禁（开源成熟做法）**：第 2 关身体入关前即检测指缝粘连（`fused_shaft_tris > 20`）；若 AI 生成的手是并指三角汤，不事后硬切，直接在腕部截断**嫁接干净的开源/CC0 二次元张指手模**（`Bridge Edge Loops` 缝合手腕并按 85 分位对齐肤色），从根源保证握拳/兰花指不变形；
+   - 运行统一 5 层自纠察门禁 `python scripts/gate4_rig_vrm.py --audit <out_compact.vrm> --vrma-dir <vrma_dir>`（13 秒自动检查渲染/Mipmap、手部拓扑与权重、碰撞体静态零穿插、13 表情线性、`audit_vrma_physics.mjs` 全动作 60 Hz 物理），再在 Charakuru 实时 Three.js 视口截取多角度特写复核后交付用户（若需 60 FPS 轻量化，须在第 1/2 关投 4K 贴图**之前**使用 4–6 万面干净重拓扑网格 `head-ret` / `body-ret`，不在第 4 关事后硬减面）。
