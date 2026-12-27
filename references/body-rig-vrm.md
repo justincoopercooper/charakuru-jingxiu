@@ -53,5 +53,6 @@
    - 映射 13 组 `VRMC_vrm` 1.0 Expressions（`override_blink / override_mouth` 互斥），清零非脸部发丝的形变漂移；
    - 导出 VRM 1.0 后运行 `python scripts/gate4_rig_vrm.py --optimize in.vrm out_compact.vrm --sync-char-dir <角色目录>`，自动转为 glTF 稀疏 morph targets、剔除 MToon 无需的法线 morph、压缩不透明大图并按 `path` 去重同步回工作台。
 4. **实机物理与工作台 Three.js 终检交付**：
-   - 运行 Charakuru 原生四连检：`readProject()`、`inspectMToonVRM()`、`node D:\charakuru\scripts\verify-springs.mjs`（90 帧 `@pixiv/three-vrm` 实时摆动）与 `node D:\charakuru\scripts\verify-vrm-expressions.mjs`（13 表情线性校验）；
-   - 在 Charakuru 实时 Three.js 视口截取全身与面部特写实机图，肉眼确认肤色、五官与裙摆/长发摆动无误后交付用户（工作台仅作预览与可选手动拼装，所有本地关卡自主执行，不受旧 `AGENTS.md` 或 `begin` 请求锁阻塞）。
+   - 导出前确保所有物理骨链的静态初始节点与绑定碰撞体保持正间隙（`dist >= radius + hitRadius + 0.006 m`，零初始穿插），阻尼 `dragForce = 0.72–0.78`、刚度根部高末端渐降，防止急蹲/急跳时 Verlet 物理 180° 翻转坍缩；
+   - 运行 Charakuru 原生校验与多动作自动化审计：`readProject()`、`inspectMToonVRM()`、`node D:\charakuru\scripts\verify-vrm-expressions.mjs`（13 表情线性校验）以及 `node scripts/audit_vrma_physics.mjs <out_compact.vrm> <vrma_dir>`（对全部 `.vrma` 动作按 60 Hz 逐帧检测每条物理链的最大摆角、瞬跳与冻结，替代只看单帧）；
+   - 在 Charakuru 实时 Three.js 视口截取多角度全身与面部特写实机图复核无误后交付用户（若需 60 FPS 轻量化，须在第 1/2 关投 4K 贴图**之前**使用 4–6 万面干净重拓扑网格 `head-ret` / `body-ret`，不在第 4 关事后硬减面）。
