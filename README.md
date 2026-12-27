@@ -20,4 +20,4 @@
 - [SKILL.md](./SKILL.md)：主技能入口与四关总流程
 - `agents/openai.yaml`：Codex 技能元数据
 - `references/`：`fast-neutral.md`、`neutral-gate.md`、`expressions.md`、`body-rig-vrm.md`
-- `scripts/`：全套通用 Python 脚本（Pass 1–4 批处理、开窗、VRoid 表情与瘦身、超分与回归守卫）
+- `scripts/`：全四关跨角色通用确定性 Python 脚本（`multiview_batch.py` 含 1:1 侧脸剪影叠图、`pass2/3/4`、`gate2_body_toon.py`、`gate3_join_fit.py`、`gate4_rig_vrm.py`、超分与回归守卫）

@@ -43,11 +43,14 @@
 1. **骨架底座与权重传递**：
    - 以 Charakuru 工作台（`D:\charakuru`）的 VRM 1.0 标准人型骨架（双臂纯 X 轴水平 T-pose，按底座实际骨数自动映射全部存在的人型骨，含 `upperChest`、`toes` 与大拇指 `Metacarpal/Proximal/Distal`）为底座，通过表面最近邻投射将权重传递到 500k 原身，并清理身体网格上的眼骨残权；若个别小骨（如手指/拇指）出现 `0` 权重，直接在 Blender 内按骨段半径局部距离分配权重并归一化复验。
    - 将第 1 关头模整颗绑给 `Head` 骨、`OpenTopo | Globe.L/R` 绑给 `LeftEye / RightEye` 骨、领结等胸口小件绑给 `upperChest` 骨；Blender/VRM 先算 Shape Keys 再叠骨骼，13 组表情自动完整保留。
-2. **手指、裙摆与 SpringBone 物理**：
-   - 直接沿用 Charakuru 底座投射的 30 指权重与骨段半径 0 权重局部补权，配合 `lida_joint_check.py`、`lida_penetration_check.py`、`lida_cloth_fit.py` 清理手臂与裙摆串权。
-   - 使用 `lida_spring_build.py` / `lida_spring_check.py` 或 Charakuru `spring-setup.py` 为长发、刘海、裙摆、飘带配置 SpringBone 及躯干/肩部/大腿碰撞体。
-3. **VRM 1.0 表情映射与 `<100 MB` 导出**：
-   - 映射 13 组 `VRMC_vrm` 1.0 Expressions（配置 `overrideBlink / overrideMouth` 互斥）。
-   - 启用稀疏 morph targets（剔除 MToon 无需的法线 morph targets）并合理压缩贴图（保留正面脸部高分，其余贴图按需压缩），使最终 `.vrm` 控制在 **`< 100 MB`**（适配 Charakuru 工作台 `128 MB` 预览上限）。
-4. **终检与同步交付**：
-   - 单脚本渲染**默认放松站姿（双臂自然垂于裙外）/ T-pose / 挥手 / 转头 / 屈膝** + 导出 `.vrm` 的真实表情滑杆验收图，`view_image` 复核通过后，备份旧版并直接将最终 `.vrm` 同步回 Charakuru 工作台预览（工作台仅作预览与可选手动拼装，所有第 1–4 关均在本地独立目录自主执行，不受旧 `AGENTS.md` 或 `begin` 请求锁阻塞）。
+2. **独立裙摆/长发/飘带物理骨链与 Charakuru 原生碰撞体**：
+   - **裙摆去大腿撕裂**：在 `hips` 下沿裙周建 8 条独立裙摆骨链（每条 3 节），将裙摆外层顶点权重平滑移出 `upper_leg.L/R`、分配给 `hips + 裙骨链`（大腿/丝袜保持原生腿骨权重），彻底消除屈膝时裙摆撕裂；
+   - **长发与飘带连续权重**：在 `head` 下建后发/侧发及大蝴蝶结飘带骨链，对全部动态发区使用**统一连续 3D 高斯权重场**（零硬切界，杜绝摆动拉丝），脸/眼/口/刘海保持 `head` 100% 刚性；
+   - **复用 Charakuru 原生脚本**：先添躯干/肩臂碰撞体，再依次调用 `D:\charakuru\scripts\spring-setup.py` 注册并审计全部物理链、调用 `D:\charakuru\scripts\apply-skirt-colliders.py` 自动挂载双大腿胶囊与裙壁碰撞体。
+3. **Cycles `EMIT` 无损烘焙 MToon、13 组表情映射与稀疏压缩导出**：
+   - 头模头发/身体走 Cycles `EMIT` 烘焙到 4K MToon，**头模正脸/眼眶/唇部保留原生 `Front8K` UV 槽**（零灰眼圈）；
+   - 映射 13 组 `VRMC_vrm` 1.0 Expressions（`override_blink / override_mouth` 互斥），清零非脸部发丝的形变漂移；
+   - 导出 VRM 1.0 后运行 `python scripts/gate4_rig_vrm.py --optimize in.vrm out_compact.vrm --sync-char-dir <角色目录>`，自动转为 glTF 稀疏 morph targets、剔除 MToon 无需的法线 morph、压缩不透明大图并同步回工作台。
+4. **实机物理验证与终检交付**：
+   - 运行 `node D:\charakuru\scripts\verify-springs.mjs <out_compact.vrm> <spring-plan.json>` 验证 90 帧 `@pixiv/three-vrm` 实时摆动；
+   - 渲染屈膝（裙摆平滑不撕裂）、转头摆发与表情验收图，`view_image` 复核无误后交付用户（工作台仅作预览与可选手动拼装，所有本地关卡自主执行，不受旧 `AGENTS.md` 或 `begin` 请求锁阻塞）。

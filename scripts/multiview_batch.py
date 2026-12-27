@@ -427,9 +427,11 @@ def build_multiview_board(references: dict, rendered: dict, base_dir: Path, out_
         diff_board_path = out_dir / "multiview_diff_board.png"
         save_rgba_topdown(np.concatenate(stacked, axis=0), diff_board_path)
 
-    # Zero-extra-render head/face close-up profile board (top 42% of foreground, prevents waist-length hair from hiding nose/jaw errors)
+    # Zero-extra-render head/face close-up profile board + 1:1 cyan/magenta silhouette overlay
     head_diff_board_path = None
+    face_overlay_path = None
     head_rows = []
+    overlay_tiles = []
     for vname in order:
         ref_rel = references.get(vname)
         if not ref_rel or vname not in ("front", "left", "right", "back"):
@@ -465,6 +467,20 @@ def build_multiview_board(references: dict, rendered: dict, base_dir: Path, out_
         bar[:, :] = [0.95, 0.18, 0.15] if flagged_h else [0.18, 0.78, 0.32]
         sep = np.full((tile, gap, 3), 0.16, dtype=np.float32)
         head_rows.append(np.concatenate([bar, sep, rt, sep, mt, sep, heat_h], axis=1))
+
+        # 1:1 anatomical silhouette overlay (cyan=reference boundary, magenta=model boundary) for front/left/right
+        if vname in ("front", "left", "right"):
+            def boundary_edge(mask):
+                p = np.pad(mask, 1, mode="constant", constant_values=False)
+                eroded = p[1:-1, 1:-1] & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+                return mask & (~eroded)
+            ov = 0.50 * rt + 0.50 * mt
+            r_edge = boundary_edge(rtm)
+            m_edge = boundary_edge(mtm)
+            ov[r_edge] = [0.05, 0.85, 0.95]   # cyan = reference silhouette
+            ov[m_edge] = [0.95, 0.15, 0.75]   # magenta = 3D model silhouette
+            ov[r_edge & m_edge] = [0.15, 0.95, 0.35]  # green = exact overlap
+            overlay_tiles.append(ov)
     if head_rows:
         hsep = np.full((gap, head_rows[0].shape[1], 3), 0.12, dtype=np.float32)
         stacked_h = []
@@ -474,11 +490,21 @@ def build_multiview_board(references: dict, rendered: dict, base_dir: Path, out_
             stacked_h.append(r)
         head_diff_board_path = out_dir / "head_profile_diff_board.png"
         save_rgba_topdown(np.concatenate(stacked_h, axis=0), head_diff_board_path)
+    if overlay_tiles:
+        vsep = np.full((tile, gap, 3), 0.14, dtype=np.float32)
+        row_ov = []
+        for i, t_im in enumerate(overlay_tiles):
+            if i > 0:
+                row_ov.append(vsep)
+            row_ov.append(t_im)
+        face_overlay_path = out_dir / "face_silhouette_1to1_overlay.png"
+        save_rgba_topdown(np.concatenate(row_ov, axis=1), face_overlay_path)
 
     return {
         "board": str(board_path),
         "diff_board": str(diff_board_path) if diff_board_path else None,
         "head_profile_diff_board": str(head_diff_board_path) if head_diff_board_path else None,
+        "face_silhouette_1to1_overlay": str(face_overlay_path) if face_overlay_path else None,
         "views": metrics,
         "auto_flags": auto_flags,
     }
