@@ -6,9 +6,9 @@
 
 ## 一、第 2 关：身体独立美化与锁版
 
-1. **高模输入**：
-   - 准备身体 T-pose 四视图（双臂水平、双脚略开与胯同宽）+ 本机超分，走混元 3D V3.6 `500k` 开启纹理直出。
-   - **直接保留混元 500k 原高模与原生 4K/8K 贴图**（跳过全身 `Instant Meshes` 重拓扑，仅按需做 `Merge by Distance 1e-5 ~ 1e-4` 非破坏性清理），完整保住十指、荷叶边、金边与褶皱。
+1. **混元 500k 高精原模输入（严禁 50k 开局，严禁 Instant Meshes / QRemeshify 重拓扑）**：
+   - 准备身体 T-pose 四视图（双臂水平、双脚略开与胯同宽，**裙摆宽度留出自然垂臂通道**）+ 本机 8K 超分（`scripts/sr_views.py` 保留 8K 对照图并生成 `≤4096px / ≤10MB` 无损 WebP 上传），走混元 3D V3.6 **500k 高模档 + 4K 去光纹理**。
+   - 实测结论：混元 50k 均匀低模档和 Instant Meshes/QRemeshify 自动重拓扑会严重破坏二次元刘海尖、麻花辫与服装褶皱；因此第 1–3 关全程保留混元 500k 原模与原始 UV，**轻量化统一放到第 4 关导出 VRM 后的最终一步，用 `scripts/simplify_vrm_meshopt.mjs`（开源 `meshoptimizer` 严格误差 + 锁 UV 边界 + 顶点紧缩）一次性完成**。
 2. **四视图校形**：
    - 运行 `scripts/multiview_batch.py`（省略特写 `camera` 走 `auto_bounds` 全包围盒构图，传入身体 `front / left / right / back` 参考图），结合 `multiview_diff_board.png` 与 `auto_flags` 在 1–2 轮内校准头身比、肩宽、腰臀、袖长与裙摆。
 3. **贴图超分、参考图校准与赛璐璐美化**：
@@ -55,4 +55,23 @@
 4. **实机物理与工作台 Three.js 终检交付**：
    - 导出前确保所有物理骨链的静态初始节点与绑定碰撞体保持正间隙（`dist >= radius + hitRadius + 0.006 m`，零初始穿插），阻尼 `dragForce = 0.72–0.78`、刚度根部高末端渐降，防止急蹲/急跳时 Verlet 物理 180° 翻转坍缩；
    - **手部拓扑前置门禁（开源成熟做法）**：第 2 关身体入关前即检测指缝粘连（`fused_shaft_tris > 20`）；若 AI 生成的手是并指三角汤，不事后硬切，直接在腕部截断**嫁接干净的开源/CC0 二次元张指手模**（`Bridge Edge Loops` 缝合手腕并按 85 分位对齐肤色），从根源保证握拳/兰花指不变形；
-   - 运行统一 5 层自纠察门禁 `python scripts/gate4_rig_vrm.py --audit <out_compact.vrm> --vrma-dir <vrma_dir>`（13 秒自动检查渲染/Mipmap、手部拓扑与权重、碰撞体静态零穿插、13 表情线性、`audit_vrma_physics.mjs` 全动作 60 Hz 物理），再在 Charakuru 实时 Three.js 视口截取多角度特写复核后交付用户（若需 60 FPS 轻量化，须在第 1/2 关投 4K 贴图**之前**使用 4–6 万面干净重拓扑网格 `head-ret` / `body-ret`，不在第 4 关事后硬减面）。
+   - 运行统一 5 层自纠察门禁 `python scripts/gate4_rig_vrm.py --audit <out_compact.vrm> --vrma-dir <vrma_dir>`（13 秒自动检查渲染/Mipmap、手部拓扑与权重、碰撞体静态零穿插、13 表情线性、`audit_vrma_physics.mjs` 全动作 60 Hz 物理及 `KneeClip` / `HandInSkirt` 真实空间穿透）；
+   - **终版无损轻量化与三视角零黑点门禁（`scripts/simplify_vrm_meshopt.mjs`）**：对导出通过的 VRM 运行 `node scripts/simplify_vrm_meshopt.mjs <in.vrm> <out_fast.vrm>`，在不经过 Blender 重导的前提下直接按 glTF 二进制完成：① 剥离大面积头发的 0 表情 Morph 负载（降 27×）；② 锁死正脸 `Face8K` + 13 组表情 + 前额刘海/麻花辫 + 双手；③ 对身体/后发/配饰执行开源 `meshoptimizer` 属性感知 + `LockBorder` 锁 UV 边界减面（**严格误差上限：身体 `0.0015`、头发 `0.0020`**，杜绝反面描边外壳扎出黑三角）+ 顶点缓冲紧缩（总面数降 ~3.7×、VRM 体积缩至 **`25–30 MB`**）；④ 完整保留头发/身体/配饰的青灰原画 MToon 彩色描边（仅关 `Face8K` 内脸描边防仰视额头/眉骨碎线）。随后在 Charakuru 实时 Three.js 视口**必截正面全身 + 背面长发 + 头顶俯视三视角**自检零黑三角、零花斑后再交付用户。
+
+## 五、VRM 1.0 精雕手部嫁接、零穿模与原画级 MToon 通用流水线
+0. **图生 3D 后一键嫁接精雕二次元手 + 手臂中轴自动居中（`scripts/graft_donor_hands.py`）**：
+   - 图生 3D（混元/Tripo）生成的粘连或畸形手掌**无需手动雕刻、也无需单独出图**。在完成基础 CharaKit 绑骨后直接运行 `graft_donor_hands.py`：先将 `upper_arm -> lower_arm -> hand` 骨链自动居中到实际衣袖网格中心线（杜绝走路/摆臂手肘错位与袖口下沿偏心），再从 Charakuru 内置供体库 `D:\charakuru\assets\donor\weighted-body.blend`（`DonorBody_1`，2,088 顶点精雕二次元手 + 32 根指骨原生权重）按单手纯正交刚体 + 等比缩放直接写入身体 bmesh，并同步将 30 根目标指骨 1:1 对齐到供体指节（杜绝拇指/指节错位扭曲），自动采样手腕肤色 UV 并校验手部世界包围盒（`dist_to_wrist < 0.14m`）。
+1. **静息态 BVH 长发防穿模外推（`scripts/clear_hair_body_bvh.py`）**：
+   - 导出 VRM 前运行 `clear_hair_body_bvh.py`，自动按骨架 `hips -> neck` 高度建立身体/披肩/上衣精确 `BVHTree`，将所有穿入衣物表面的长发顶点沿身体外法线迭代外推至 `10 mm` 空气间隙，并对位移场做 4 轮保外推拉普拉斯平滑，使长发在正面、侧面、背面与走路动态下均顺滑贴合衣物外侧且无折痕。
+2. **子骨对齐碰撞体（`scripts/patch_vrm_colliders.py`）**：自动读取 `upper_leg/lower_leg/upper_arm/lower_arm` 子骨局部 `translation` 生成精确沿骨胶囊，按全四元数世界矩阵执行零静息穿插校准（`rest_overlaps = 0`），并拆分 `HairBackColliders` / `HairSideColliders` / `SkirtFrontColliders` / `SkirtBackSideColliders` / `ArmSkirtColliders`。
+3. **360° 纯 X 轴裙圈驱动 + 原画级 MToon（`scripts/patch_vrm_reference_and_constraints.py`）**：
+   - 在 `hips` 单位坐标系下挂接 VRM 1.0 原生 `VRMC_node_constraint`（`rollAxis: "X"`），按整圈余弦衰减驱动裙根（`前 1.02 → 前侧 0.90 → 左右侧 0.50 → 后侧 0.16 → 后 0.0`），上中段覆于大腿与膝盖上方、最底端荷叶边保持 SpringBone 摆动，解决深蹲膝盖穿出且无侧边拉扯。
+   - 针对明亮舞台光校准 MToon：启用分材质极细彩色描边（脸 `0.0010`、发 `0.0013`、衣 `0.0011`，眼口睫关闭），拉出冷调二分阴影与通透肤色。
+4. **不篡改动作原姿，从建模源头控制宽裙留白**：
+   - 严禁在播放器中强行外展/篡改角色手臂动画姿态（会导致走路/摆臂僵硬不自然）。后续新角色在 **第 2 关建模阶段** 控制裙摆宽度与自然垂臂留白协调，第 4 关通过 `audit_vrma_physics.mjs` 检测 `KneeClip` 与 `HandInSkirt`。
+   - **袖口与裙底水密体通用规则**：嫁接 `DonorBody_1` 手部时，袖口内侧手腕顶点必须锁 `100% lower_arm` 并径向微收 `0.76x`（杜绝弯腕时手腕顶穿袖口）；混元/Tripo 宽裙水密体须将 `Z > 0.58m` 且距大腿骨轴 `> 0.082m` 的裙底内衬权重剥离回 `Skirt_* / hips`（保留膝盖以下真腿丝袜权重），且侧裙 `Skirt_L_01/R_01` 保持全段低刚度 SpringBone（`0.42 -> 0.28`）并挂 `center = hips`、`Hair` 挂 `center = upperChest`，让手部靠近时侧裙自然让位、切动作不炸发。
+5. **官方上游开源基准仓库（排障优先对照规范而非盲猜）**：
+   - 协议与约束标准：`https://github.com/vrm-c/vrm-specification`（`VRMC_vrm` / `VRMC_springBone` / `VRMC_node_constraint` / `VRMC_materials_mtoon`）
+   - Blender 导出内核：`https://github.com/saturday06/VRM-Addon-for-Blender`
+   - 网页渲染与物理运行时：`https://github.com/pixiv/three-vrm`
+   - 约束与物理参考实现：`https://github.com/vrm-c/UniVRM`
