@@ -57,6 +57,7 @@
    - **手部拓扑前置门禁（开源成熟做法）**：第 2 关身体入关前即检测指缝粘连（`fused_shaft_tris > 20`）；若 AI 生成的手是并指三角汤，不事后硬切，直接在腕部截断**嫁接干净的开源/CC0 二次元张指手模**（`Bridge Edge Loops` 缝合手腕并按 85 分位对齐肤色），从根源保证握拳/兰花指不变形；
    - 运行统一 5 层自纠察门禁 `python scripts/gate4_rig_vrm.py --audit <out_compact.vrm> --vrma-dir <vrma_dir>`（13 秒自动检查渲染/Mipmap、手部拓扑与权重、碰撞体静态零穿插、13 表情线性、`audit_vrma_physics.mjs` 全动作 60 Hz 物理及 `KneeClip` / `HandInSkirt` 真实空间穿透）；
    - **终版无损轻量化与三视角零黑点门禁（`scripts/simplify_vrm_meshopt.mjs`）**：对导出通过的 VRM 运行 `node scripts/simplify_vrm_meshopt.mjs <in.vrm> <out_fast.vrm>`，在不经过 Blender 重导的前提下直接按 glTF 二进制完成：① 剥离大面积头发的 0 表情 Morph 负载（降 27×）；② 锁死正脸 `Face8K` + 13 组表情 + 前额刘海/麻花辫 + 双手；③ 对身体/后发/配饰执行开源 `meshoptimizer` 属性感知 + `LockBorder` 锁 UV 边界减面（**严格误差上限：身体 `0.0015`、头发 `0.0020`**，杜绝反面描边外壳扎出黑三角）+ 顶点缓冲紧缩（总面数降 ~3.7×、VRM 体积缩至 **`25–30 MB`**）；④ 完整保留头发/身体/配饰的青灰原画 MToon 彩色描边（仅关 `Face8K` 内脸描边防仰视额头/眉骨碎线）。随后在 Charakuru 实时 Three.js 视口**必截正面全身 + 背面长发 + 头顶俯视三视角**自检零黑三角、零花斑后再交付用户。
+   - **Charakuru 2.0 全套 22 款贴合面片表情注入（可选，`scripts/add_face_cards_vrm.py`）**：运行 `python scripts/add_face_cards_vrm.py <in.vrm> <out.vrm> --sync-char-dir <char_dir>`，基于角色实际 3D `Face8K / Globe.L/R / HeadHair / LipOuter` 表面紧贴投射（`0.9–1.6 mm` 零悬浮），为 8 款替换眼自动在 `Globe.L/R + LashCollar.L/R` 添加真实收眼 Morph，为 4 款图形嘴与替换眼自动采样唇/颊肤色做 C2 柔羽融合，并将 `青脸` 投射至刘海后方额头皮肤，零损注入全部 22 款 `EA_card_*` 自定义表情（仅增加 ~1.7 MB，关闭时缩藏颅内）。
 
 ## 五、VRM 1.0 精雕手部嫁接、零穿模与原画级 MToon 通用流水线
 0. **图生 3D 后一键嫁接精雕二次元手 + 手臂中轴自动居中（`scripts/graft_donor_hands.py`）**：
