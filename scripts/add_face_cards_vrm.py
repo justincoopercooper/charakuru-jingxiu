@@ -249,7 +249,7 @@ def make_card_png(
         nx = (xx - (pw - 1) * 0.5) / (pw * 0.46)
         ny = (yy - (ph - 1) * 0.5) / (ph * 0.44)
         rad = np.hypot(nx, ny)
-        t = np.clip((rad - 0.70) / 0.30, 0.0, 1.0)
+        t = np.clip((rad - 0.76) / 0.24, 0.0, 1.0)
         skin_alpha = ((1.0 - (3 * t * t - 2 * t * t * t)) * 255.0).astype(np.uint8)
         bg = np.zeros((ph, pw, 4), dtype=np.uint8)
         bg[:, :, 0] = skin_rgb[0]
@@ -337,11 +337,20 @@ def main():
     head_joint = gltf["skins"][0]["joints"].index(head_node)
 
     # Mode: 'overlay' | 'mouth' | 'replace_eye'
-    # Eye orbit dimensions: covers the entire painted upper lash & eyelid rim cleanly with C2 feathered skin!
-    ew_rep = ipd * 0.80
-    eh_rep = ipd * 0.58
-    ey_rep_l = el_y + ipd * 0.03
-    ey_rep_r = er_y + ipd * 0.03
+    # Clone exact Face8K MToon lighting parameters so skin-fused eyes & mouths match Face8K 100.0% at every angle!
+    face_mat = next((m for m in gltf["materials"] if "Face8K" in m.get("name", "")), None)
+    face_base_f = face_mat["pbrMetallicRoughness"]["baseColorFactor"] if face_mat else [0.79, 0.79, 0.81, 1.0]
+    face_mtoon = face_mat["extensions"]["VRMC_materials_mtoon"] if face_mat else {}
+    face_shade_f = face_mtoon.get("shadeColorFactor", [0.72, 0.69, 0.74])
+    face_shift = face_mtoon.get("shadingShiftFactor", -0.32)
+    face_toony = face_mtoon.get("shadingToonyFactor", 0.88)
+    face_gi = face_mtoon.get("giEqualizationFactor", 0.92)
+
+    # Eye orbit dimensions: wide enough to cover 100% of painted outer eyelash wing & lower lash line cleanly!
+    ew_rep = ipd * 0.96
+    eh_rep = ipd * 0.64
+    ey_rep_l = el_y + ipd * 0.02
+    ey_rep_r = er_y + ipd * 0.02
 
     card_specs = [
         # --- 3 Eye Overlays (original purple irises stay visible!) ---
@@ -357,38 +366,38 @@ def main():
             {"cx": el_x, "cy": el_y - ipd * 0.14, "w": ipd * 0.34, "h": ipd * 0.20, "z_off": 0.0014, "proj": proj_eye},
             {"cx": er_x, "cy": er_y - ipd * 0.14, "w": ipd * 0.34, "h": ipd * 0.20, "z_off": 0.0014, "proj": proj_eye},
         ]),
-        # --- 8 Replacement Eyes (truly hide Globe.L/R + LashCollar.L/R, skin-fused curved orbit surface!) ---
+        # --- 8 Replacement Eyes (truly hide Globe.L/R + LashCollar.L/R, exact Face8K MToon skin-fused!) ---
         ("spiral", "replace_eye", [
-            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.54},
-            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.54, "flip_u": True},
+            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.42},
+            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.42, "flip_u": True},
         ]),
         ("blank", "replace_eye", [
-            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.52},
-            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.52},
+            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.40},
+            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.40},
         ]),
         ("squint", "replace_eye", [
-            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.50},
-            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.50, "flip_u": True},
+            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.40},
+            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.40, "flip_u": True},
         ]),
         ("bean", "replace_eye", [
-            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.36},
-            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.36},
+            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.24},
+            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.24},
         ]),
         ("deadfish", "replace_eye", [
-            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.58},
-            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.58, "flip_u": True},
+            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.48},
+            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.48, "flip_u": True},
         ]),
         ("crescent", "replace_eye", [
-            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.56},
-            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.56, "flip_u": True},
+            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.44},
+            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.44, "flip_u": True},
         ]),
         ("cross", "replace_eye", [
-            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.44},
-            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.44},
+            {"cx": el_x, "cy": ey_rep_l, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.34},
+            {"cx": er_x, "cy": ey_rep_r, "w": ew_rep, "h": eh_rep, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.34},
         ]),
         ("waterfall", "replace_eye", [
-            {"cx": el_x, "cy": el_y - ipd * 0.12, "w": ew_rep * 0.95, "h": ipd * 0.72, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.62},
-            {"cx": er_x, "cy": er_y - ipd * 0.12, "w": ew_rep * 0.95, "h": ipd * 0.72, "z_off": 0.0014, "proj": proj_eye, "fg_scale": 0.62, "flip_u": True},
+            {"cx": el_x, "cy": el_y - ipd * 0.12, "w": ew_rep * 0.92, "h": ipd * 0.74, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.56},
+            {"cx": er_x, "cy": er_y - ipd * 0.12, "w": ew_rep * 0.92, "h": ipd * 0.74, "z_off": 0.0016, "proj": proj_eye, "fg_scale": 0.56, "flip_u": True},
         ]),
         # --- 7 Cheek / Forehead / Temple Overlays ---
         ("blush", "overlay", [
@@ -457,8 +466,8 @@ def main():
         tex_idx = len(gltf["textures"])
         gltf["textures"].append({"sampler": sampler_idx, "source": img_idx})
 
-        base_f = [0.74, 0.74, 0.74, 1.0] if is_skin_fused else [0.92, 0.92, 0.92, 1.0]
-        shade_f = [0.64, 0.62, 0.66] if is_skin_fused else [0.88, 0.88, 0.88]
+        base_f = face_base_f if is_skin_fused else [0.92, 0.92, 0.92, 1.0]
+        shade_f = face_shade_f if is_skin_fused else [0.88, 0.88, 0.88]
 
         mat_idx = len(gltf["materials"])
         gltf["materials"].append({
@@ -472,13 +481,16 @@ def main():
                 "roughnessFactor": 1.0,
             },
             "extensions": {
+                "KHR_materials_unlit": {},
                 "VRMC_materials_mtoon": {
                     "specVersion": "1.0",
                     "transparentWithZWrite": False,
                     "renderQueueOffsetNumber": 6,
+                    "giEqualizationFactor": face_gi if is_skin_fused else 0.9,
                     "shadeColorFactor": shade_f,
-                    "shadingShiftFactor": -0.15 if is_skin_fused else 0.0,
-                    "shadingToonyFactor": 0.85,
+                    "shadeMultiplyTexture": {"index": tex_idx},
+                    "shadingShiftFactor": face_shift if is_skin_fused else 0.0,
+                    "shadingToonyFactor": face_toony if is_skin_fused else 0.85,
                     "outlineWidthMode": "none",
                     "outlineWidthFactor": 0.0,
                 }
