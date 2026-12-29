@@ -32,7 +32,10 @@
 3. **颈口对齐与静态长发平滑防穿模**：
    - 删身体旧头前先测旧头包围盒（宽高深、下巴 Z、颈心 XY，限定在头颈 X 区间内避免伤及 T-pose 双手）。
    - 优先由用户在 Charakuru 工作台手动对齐头身位置，或按头颅上 38% 对齐颈心 XY，使下巴与嘴唇完整露出衣领上方。
-   - **静态长发防穿模（跨角色通用）**：仅取躯干后背碰撞壳（`|X| <= 0.155 × 身高` 且 `Y > 头心`，自动排除 T-pose 水平手臂），检测真正穿入后背/披肩的发区，用低频平滑位移场沿 `+Y` 做最小必要幅度轻抬（头顶、耳根及耳侧发区衰减至 `0`，同步更新 `Basis` 且保持 13 组 Shape Keys 不变）；保持耳侧垂发原本的前后舒展层次，手臂与耳侧发的避让交由第 4 关自然站姿与 SpringBone 碰撞球处理。
+   - **静态长发防穿模（跨角色通用，必须在第 3 关绑骨前完成 — `scripts/gate3_long_hair_drape.py`）**：
+     - Charakuru 原流程默认面向短发/齐肩发；对长发+披肩/泡泡袖角色，头模直接拼接会导致中下段长发天生嵌进躯干/腋下最深达 `12 cm`，第 4 关物理无法无畸形“掏出”。
+     - 调用 `drape_hair_behind_body_gate3(head_ob, body_ob, v_is_face, rig_ob=rig)`：自动识别短发跳过；自动基于人形 `head`/`neck` 骨与 `Face8K` KDTree 锁定 **3D 头-下巴-脖颈 `0.0 mm` 零位移保护区**（防止共用 `mat 0` 的下巴底面被拉变形）；自动保留耳前/肩前短鬓角自然垂落（不往后硬拽成三角尖角）；将背后与下段长发沿身体真实外表面高度场 `Y_back(x, z)` 在 ~13.5 cm 缓坡上平滑垂坠到表面外侧，并同步写入 `Basis` 与所有 Shape Keys。
+   - **配饰贴合硬门禁**：所有独立蝴蝶结/领结/发夹装配后，必须在正侧面特写实测贴合间隙——领结紧贴衣领表面（间隙 `< 5 mm` 且自动采样背后衣领骨权重），脑后发结飘带贴合后发**最外发脊**外侧 `12–15 mm`（同时同步调整 `BowTail_L/R` 骨骼，杜绝悬空 5 cm 或蹭进发丝）。
 4. **验收与锁版**：
    - 渲染正/侧/背头身接缝图与左右肩特写并 `view_image` 复核（确认画风统一、零埋领、配饰贴合、后背与侧面袖口长发均顺滑无穿模），主文件用 `compress=True` 压缩保存，交付整身静态 `.blend`（支持用户手动微调）确认锁版。
 
@@ -44,9 +47,14 @@
    - 以 Charakuru 工作台（`D:\charakuru`）的 VRM 1.0 标准人型骨架（双臂纯 X 轴水平 T-pose，按底座实际骨数自动映射全部存在的人型骨，含 `upperChest`、`toes` 与大拇指 `Metacarpal/Proximal/Distal`）为底座，通过表面最近邻投射将权重传递到 500k 原身，并清理身体网格上的眼骨残权；若个别小骨（如手指/拇指）出现 `0` 权重，直接在 Blender 内按骨段半径局部距离分配权重并归一化复验。
    - 将第 1 关头模整颗绑给 `Head` 骨、`OpenTopo | Globe.L/R` 绑给 `LeftEye / RightEye` 骨；**领结等贴身小件自动采样背后身体表面的骨骼权重**（杜绝转头/低头悬空）；对双手做**逐指独立权重隔离**（每根手指仅保留自身指骨链与同侧 `hand.L/R` 权重，清零相邻手指串扰与非手部杂权重，强校验 `zero_weight == 0 && cross_finger_bleed == 0 && stray_non_hand_spikes == 0`）；Blender/VRM 先算 Shape Keys 再叠骨骼，13 组表情自动完整保留。
 2. **独立裙摆/长发/飘带物理骨链与 Charakuru 原生碰撞体**：
-   - **裙摆去大腿撕裂**：在 `hips` 下沿裙周建 8 条独立裙摆骨链（每条 3 节），将裙摆外层顶点权重平滑移出 `upper_leg.L/R`、分配给 `hips + 裙骨链`（大腿/丝袜保持原生腿骨权重），彻底消除屈膝时裙摆撕裂；
-   - **长发与飘带连续权重**：在 `head` 下建后发/侧发及大蝴蝶结飘带骨链，对全部动态发区使用**统一连续 3D 高斯权重场**（零硬切界，杜绝摆动拉丝），脸/眼/口/刘海保持 `head` 100% 刚性；
-   - **复用 Charakuru 原生脚本**：先添躯干/肩臂碰撞体（`HairBackColliders` 与 `HairSideColliders` 独立分组），再依次调用 `D:\charakuru\scripts\spring-setup.py` 与 `D:\charakuru\scripts\apply-skirt-colliders.py`；长裙角色额外在 `Skirt/legs` 补齐 `lower_leg.L/R` 小腿胶囊与侧裙 `ArmSkirtColliders` 前臂/手部碰撞体，防止大动作屈膝小腿/脚尖穿裙与摆臂穿裙。
+   - **裙摆与长发双线性 2×2（恒 ≤4 骨）无撕裂权重**：
+     - 在 `hips` 下沿裙周建 8 条独立裙摆骨链（`F/FL/L/BL/B/BR/R/FR`），在 `head` 下沿垂坠后的后发幕帘建左右对称均匀分布的 8 条发链（相邻方位角差均匀 `~11–13°`，避免局部窄缝拉伸）；
+     - 对**全部动态头发与全部 8 列裙摆**统一使用**数学 C1 连续的双线性 2×2（每顶点严格 ≤4 骨）权重**，彻底杜绝 glTF 4 骨截断在深蹲/转圈时产生 `60x` 锯齿撕裂；下巴/脖颈保护区与肩前短鬓角分别保持 `head = 1.0` 与轻度衰减权重；
+   - **深置躯干碰撞体 + 平滑 8 列裙摆驱动桥 + 解剖腿部碰撞体 + 纯原生 VRM 1.0 丝滑物理**：
+     - **深置大半径躯干背墙胶囊**：将 `upperChest / chest / spine / hips` 后背碰撞胶囊中心前移进胸腔内侧（`Z_center ≈ +0.07m`）并相应加大半径（`r ≈ 0.165–0.175m`），背面外轮廓仍紧贴衣背，但轴线深藏体内，杜绝弯腰/下蹲时头发越过轴线翻到胸前卡死；
+     - **长发与飘带纯原生丝滑参数**：删除长发与蝴蝶结飘带的 `center` 骨绑定（仅短刘海 `Fringe` 留 `center = neck`），采用根-梢递减刚度（`1.30 → 0.36`）、适度阻尼（`0.52 → 0.42`）与真实重力（`0.20 → 0.50`），转圈自然离心甩开、下蹲自然重力垂落；前端渲染层（`D:\charakuru\public\app\three\vrm-dynamic-polish.mjs`）**严禁**对头发做 JS 逐顶点硬推或四元数覆盖，仅保留通用的 14 传感器手-裙避让 + 4 胶囊腿/膝-裙（仅作用于 `Skirt_*` 布料权重）顺滑避让与切帧防瞬移保护；
+     - **平滑 8 列裙摆驱动桥 + 解剖腿部碰撞体**：`VRMC_node_constraint` 纯 X 轴滚转驱动按整圈平滑衰减（`F: 0.44+0.44=0.88 → FL/FR: 0.78 → L/R: 0.36 过渡桥 → BL/BR: 0.16 → B: 0.00`，相邻步进 `≤ 0.45`，杜绝侧裙断崖），同时将大腿/膝盖/小腿碰撞体控制在真实解剖半径（`7.6 / 7.8 / 6.2 cm`，严禁 `> 9.5 cm` 巨球把深蹲下摆顶翻成雨伞），前裙最底端下摆 `03 -> End` 保持低刚度高重力（`0.16/0.14`, `grav 1.30`）自然覆盖膝前。
+   - **法线安全红线**：导出前**严禁**对开放/双层网格（`Body` 与拆掉脸孔后的 `HeadHair_NoMorph`）调用全局 `bmesh.ops.recalc_face_normals()`，只允许对独立封闭小饰品（如发夹）做凸体外法线修复。
 3. **Cycles `EMIT` 无损烘焙 MToon、单 UV 合并、13 组表情映射与稀疏压缩导出**：
    - 头模头发/身体走 Cycles `EMIT` 烘焙到 4K MToon，头模正脸/眼眶/唇部保留原生 `Front8K` 贴图，**导出 VRM 前将 `Face8K` 材质面片的 `Front8K` UV 坐标写入主 UV 层（`TEXCOORD_0`）并删除多余 UV 层**，确保 glTF 导出后正脸 UV 100% 精准；
    - MToon 材质按 Charakuru Three.js 场景光照（`Hemisphere 2.2 + Directional 2.2`）将亮面 `baseColorFactor` 标定至 `0.74`、`shadeColorFactor` 设为柔焦阴影（`0.76–0.86 × 0.74`）、`emissiveFactor` 归零、`outlineWidthMode = "none"`；
@@ -55,10 +63,19 @@
 4. **实机物理与工作台 Three.js 终检交付**：
    - 导出前确保所有物理骨链的静态初始节点与绑定碰撞体保持正间隙（`dist >= radius + hitRadius + 0.006 m`，零初始穿插），阻尼 `dragForce = 0.72–0.78`、刚度根部高末端渐降，防止急蹲/急跳时 Verlet 物理 180° 翻转坍缩；
    - **手部拓扑前置门禁（开源成熟做法）**：第 2 关身体入关前即检测指缝粘连（`fused_shaft_tris > 20`）；若 AI 生成的手是并指三角汤，不事后硬切，直接在腕部截断**嫁接干净的开源/CC0 二次元张指手模**（`Bridge Edge Loops` 缝合手腕并按 85 分位对齐肤色），从根源保证握拳/兰花指不变形；
-   - 运行统一 5 层自纠察门禁 `python scripts/gate4_rig_vrm.py --audit <out_compact.vrm> --vrma-dir <vrma_dir>`（13 秒自动检查渲染/Mipmap、手部拓扑与权重、碰撞体静态零穿插、13 表情线性、`audit_vrma_physics.mjs` 全动作 60 Hz 物理及 `KneeClip` / `HandInSkirt` 真实空间穿透）；
-   - **终版无损轻量化与三视角零黑点门禁（`scripts/simplify_vrm_meshopt.mjs`）**：对导出通过的 VRM 运行 `node scripts/simplify_vrm_meshopt.mjs <in.vrm> <out_fast.vrm>`，在不经过 Blender 重导的前提下直接按 glTF 二进制完成：① 剥离大面积头发的 0 表情 Morph 负载（降 27×）；② 锁死正脸 `Face8K` + 13 组表情 + 前额刘海/麻花辫 + 双手；③ 对身体/后发/配饰执行开源 `meshoptimizer` 属性感知 + `LockBorder` 锁 UV 边界减面（**严格误差上限：身体 `0.0015`、头发 `0.0020`**，杜绝反面描边外壳扎出黑三角）+ 顶点缓冲紧缩（总面数降 ~3.7×、VRM 体积缩至 **`25–30 MB`**）；④ 完整保留头发/身体/配饰的青灰原画 MToon 彩色描边（仅关 `Face8K` 内脸描边防仰视额头/眉骨碎线）。随后在 Charakuru 实时 Three.js 视口**必截正面全身 + 背面长发 + 头顶俯视三视角**自检零黑三角、零花斑后再交付用户。
+   - **全自动 6 门禁统一质检（交付前必跑，零豁免 — `scripts/audit_vrm_full_gates.mjs`）**：
+     - 对最终 `.vrm` 运行 `node scripts/audit_vrm_full_gates.mjs <final.vrm>`（约 25 秒，零硬编码、跨角色通用），自动检测 6 大类缺陷并在任一门禁不通过时直接退出报错：
+       1. **Gate 1（静息法线与配饰贴合）**：校验裙摆外法线朝向（`>= 60%` 朝外，防全局重算法线翻灰）、下巴底面法线朝向（`>= 60%` 朝下，防下巴灰条）、以及全部蝴蝶结/发饰与表面间隙（`p10 <= 18 mm, p90 <= 45 mm`，防悬空）；
+       2. **Gate 2（4×4 零穿插、腿部碰撞体与裙摆驱动连续性）**：校验 `RestPenetrations == 0`、腿/膝碰撞半径 `<= 9.5 cm`、8 列裙摆驱动相邻步进 `<= 0.50`；
+       3. **Gate 3（9 动作真实蒙皮 4 射线头发-身体穿模）**：基于实时蒙皮身体三角网格做 4 射线实心穿透审计（覆盖 `REST`、`walk`、`VRMA_01..07`）；
+       4. **Gate 4（头发 & 裙摆双边拉伸撕裂门禁）**：同时监控头发 `p99.9` 边拉伸与裙摆 `>4x` 撕裂边数，自动拦下尖刺与接缝撕裂；
+       5. **Gate 5（深蹲膝盖-裙摆覆罩门禁）**：校验 `VRMA_02` 深蹲前裙下摆相对膝盖垂落与前伸净空，防止下摆翻成雨伞或膝盖穿裙；
+       6. **Gate 6（物理灵动度与自然度门禁）**：校验转圈离心甩开增量（`spinFlare >= +3.0 cm`）与走路中段自然摆角（`walkSwing >= 2.5°`），防止物理过硬像铁板。
+   - **强制特写 + 全身浏览器实拍门禁（6 门禁全绿后执行）**：
+     - 严禁只拍远景全身！在 Charakuru 实时 Three.js 视口（`0` 控制台/WebGL 报错）必须拍齐并人工/视觉核验：① 脸部+下巴+领结 3/4 放大特写；② 纯左侧面与纯右侧面放大特写（查鬓角自然度与前后蝴蝶结贴合）；③ 背面 3/4 发饰特写；④ 全身 `走路`、`VRMA_02 (打招呼深蹲正面+右前 3/4 & 挥手)`、`VRMA_05 (转圈中段)`、`VRMA_07 (下蹲)`。全部干净后再通知用户验收。
+   - **终版无损轻量化与三视角零黑点门禁（`scripts/simplify_vrm_meshopt.mjs`）**：对导出通过的 VRM 运行 `node scripts/simplify_vrm_meshopt.mjs <in.vrm> <out_fast.vrm>`，在不经过 Blender 重导的前提下直接按 glTF 二进制完成：① 剥离大面积头发的 0 表情 Morph 负载（降 27×）；② 锁死正脸 `Face8K` + 13 组表情 + 前额刘海/麻花辫 + 双手；③ 对身体/后发/配饰执行开源 `meshoptimizer` 属性感知 + `LockBorder` 锁 UV 边界减面（**严格误差上限：身体 `0.0015`、头发 `0.0020`**，杜绝反面描边外壳扎出黑三角）+ 顶点缓冲紧缩（总面数降 ~3.7×、VRM 体积缩至 **`25–45 MB`**）；④ 完整保留头发/身体/配饰的青灰原画 MToon 彩色描边（仅关 `Face8K` 内脸描边防仰视额头/眉骨碎线）。随后在 Charakuru 实时 Three.js 视口**必截正面全身 + 背面长发 + 头顶俯视三视角**自检零黑三角、零花斑后再交付用户。
    - **Charakuru 2.0 全套 22 款贴合面片表情注入（可选，`scripts/add_face_cards_vrm.py`）**：运行 `python scripts/add_face_cards_vrm.py <in.vrm> <out.vrm> --sync-char-dir <char_dir>`，基于角色实际 3D `Face8K / Globe.L/R / HeadHair / LipOuter` 表面紧贴投射（`0.9–1.6 mm` 零悬浮），为 8 款替换眼自动在 `Globe.L/R + LashCollar.L/R` 添加真实收眼 Morph，为 4 款图形嘴与替换眼自动采样唇/颊肤色做 C2 柔羽融合，并将 `青脸` 投射至刘海后方额头皮肤，零损注入全部 22 款 `EA_card_*` 自定义表情（仅增加 ~1.7 MB，关闭时缩藏颅内）。
-   - **终版物理零穿插校准与 MToon 质感增强（`scripts/patch_vrm_physics_and_mtoon.py`）**：运行 `python scripts/patch_vrm_physics_and_mtoon.py <in.vrm> <out.vrm> [--sync-char-dir <char_dir>]`，按真实 4×4 四元数世界矩阵审计并确保全部物理链静息态 `rest_penetrations = 0`（侧发碰撞组保持头/颈/胸 + 前臂/手部，手部与前臂裙摆碰撞半径收紧至 `4.2–4.4 cm` 防止摆手撞凹外套，后发/侧发/飘带分别锚定 `upperChest` / `head` 参考骨并配渐变刚度阻尼）；同时可选注入原生 VRM 1.0 MToon 流动天使环头发 MatCap、金属饰品 MatCap 与柔和边缘 Rim 光（网页及各 VRM 软件通用，且保持 `Face8K` 纯净匹配 22 面片）。若需进一步交互式拖拽微调胶囊碰撞体，可直接导入开源 **Unity + UniVRM 1.0 (`com.vrmc.vrm`)** 在 Play Mode 中实时调参并重新导出 VRM 1.0。
+   - **终版物理零穿插校准与 MToon 质感增强（`scripts/patch_vrm_physics_and_mtoon.py`）**：运行 `python scripts/patch_vrm_physics_and_mtoon.py <in.vrm> <out.vrm> [--sync-char-dir <char_dir>]`，按真实 4×4 四元数世界矩阵审计并确保全部物理链静息态 `rest_penetrations = 0`（深置大半径躯干背墙胶囊 + 侧发碰撞组头/颈/胸/手臂 + 解剖半径腿/膝碰撞体；长发与飘带去掉 `center` 锁死，仅短刘海 `Fringe` 留 `center = neck`，配根-梢递减刚度与适度阻尼）；同时可选注入原生 VRM 1.0 MToon 流动天使环头发 MatCap、金属饰品 MatCap 与柔和边缘 Rim 光（网页及各 VRM 软件通用，且保持 `Face8K` 纯净匹配 22 面片）。若需进一步交互式拖拽微调胶囊碰撞体，可直接导入开源 **Unity + UniVRM 1.0 (`com.vrmc.vrm`)** 在 Play Mode 中实时调参并重新导出 VRM 1.0。
 
 ## 五、VRM 1.0 精雕手部嫁接、零穿模与原画级 MToon 通用流水线
 0. **图生 3D 后一键嫁接精雕二次元手 + 手臂中轴自动居中（`scripts/graft_donor_hands.py`）**：
@@ -70,8 +87,8 @@
    - 在 `hips` 单位坐标系下挂接 VRM 1.0 原生 `VRMC_node_constraint`（`rollAxis: "X"`），按整圈余弦衰减驱动裙根（`前 1.02 → 前侧 0.90 → 左右侧 0.50 → 后侧 0.16 → 后 0.0`），上中段覆于大腿与膝盖上方、最底端荷叶边保持 SpringBone 摆动，解决深蹲膝盖穿出且无侧边拉扯。
    - 针对明亮舞台光校准 MToon：启用分材质极细彩色描边（脸 `0.0010`、发 `0.0013`、衣 `0.0011`，眼口睫关闭），拉出冷调二分阴影与通透肤色。
 4. **不篡改动作原姿，从建模源头控制宽裙留白**：
-   - 严禁在播放器中强行外展/篡改角色手臂动画姿态（会导致走路/摆臂僵硬不自然）。后续新角色在 **第 2 关建模阶段** 控制裙摆宽度与自然垂臂留白协调，第 4 关通过 `audit_vrma_physics.mjs` 检测 `KneeClip` 与 `HandInSkirt`。
-   - **袖口与裙底水密体通用规则**：嫁接 `DonorBody_1` 手部时，袖口内侧手腕顶点必须锁 `100% lower_arm` 并径向微收 `0.76x`（杜绝弯腕时手腕顶穿袖口）；混元/Tripo 宽裙水密体须将 `Z > 0.58m` 且距大腿骨轴 `> 0.082m` 的裙底内衬权重剥离回 `Skirt_* / hips`（保留膝盖以下真腿丝袜权重），且侧裙 `Skirt_L_01/R_01` 保持全段低刚度 SpringBone（`0.42 -> 0.28`）并挂 `center = hips`、`Hair` 挂 `center = upperChest`，让手部靠近时侧裙自然让位、切动作不炸发。
+   - 严禁在播放器中强行外展/篡改角色手臂动画姿态（会导致走路/摆臂僵硬不自然）。后续新角色在 **第 2 关建模阶段** 控制裙摆宽度与自然垂臂留白协调，第 4 关通过 `scripts/audit_vrm_full_gates.mjs` 全自动 6 门禁校验穿模、拉伸撕裂、深蹲覆罩与物理灵动度。
+   - **袖口与裙底水密体通用规则**：嫁接 `DonorBody_1` 手部时，袖口内侧手腕顶点必须锁 `100% lower_arm` 并径向微收 `0.76x`（杜绝弯腕时手腕顶穿袖口）；混元/Tripo 宽裙水密体须将 `Z > 0.58m` 且距大腿骨轴 `> 0.082m` 的裙底内衬权重剥离回 `Skirt_* / hips`（保留膝盖以下真腿丝袜权重），且侧裙 `Skirt_L_01/R_01` 保持平滑过渡驱动桥 + 低刚度 SpringBone 并挂 `center = hips`；长发与飘带去掉 `center` 锁死（靠切动作单帧瞬移重置防炸发，而非用 `center = upperChest` 锁死物理）。
 5. **官方上游开源基准仓库（排障优先对照规范而非盲猜）**：
    - 协议与约束标准：`https://github.com/vrm-c/vrm-specification`（`VRMC_vrm` / `VRMC_springBone` / `VRMC_node_constraint` / `VRMC_materials_mtoon`）
    - Blender 导出内核：`https://github.com/saturday06/VRM-Addon-for-Blender`
