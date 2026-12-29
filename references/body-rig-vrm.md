@@ -76,6 +76,16 @@
    - **终版无损轻量化与三视角零黑点门禁（`scripts/simplify_vrm_meshopt.mjs`）**：对导出通过的 VRM 运行 `node scripts/simplify_vrm_meshopt.mjs <in.vrm> <out_fast.vrm>`，在不经过 Blender 重导的前提下直接按 glTF 二进制完成：① 剥离大面积头发的 0 表情 Morph 负载（降 27×）；② 锁死正脸 `Face8K` + 13 组表情 + 前额刘海/麻花辫 + 双手；③ 对身体/后发/配饰执行开源 `meshoptimizer` 属性感知 + `LockBorder` 锁 UV 边界减面（**严格误差上限：身体 `0.0015`、头发 `0.0020`**，杜绝反面描边外壳扎出黑三角）+ 顶点缓冲紧缩（总面数降 ~3.7×、VRM 体积缩至 **`25–45 MB`**）；④ 完整保留头发/身体/配饰的青灰原画 MToon 彩色描边（仅关 `Face8K` 内脸描边防仰视额头/眉骨碎线）。随后在 Charakuru 实时 Three.js 视口**必截正面全身 + 背面长发 + 头顶俯视三视角**自检零黑三角、零花斑后再交付用户。
    - **Charakuru 2.0 全套 22 款贴合面片表情注入（可选，`scripts/add_face_cards_vrm.py`）**：运行 `python scripts/add_face_cards_vrm.py <in.vrm> <out.vrm> --sync-char-dir <char_dir>`，基于角色实际 3D `Face8K / Globe.L/R / HeadHair / LipOuter` 表面紧贴投射（`0.9–1.6 mm` 零悬浮），为 8 款替换眼自动在 `Globe.L/R + LashCollar.L/R` 添加真实收眼 Morph，为 4 款图形嘴与替换眼自动采样唇/颊肤色做 C2 柔羽融合，并将 `青脸` 投射至刘海后方额头皮肤，零损注入全部 22 款 `EA_card_*` 自定义表情（仅增加 ~1.7 MB，关闭时缩藏颅内）。
    - **终版物理零穿插校准与 MToon 质感增强（`scripts/patch_vrm_physics_and_mtoon.py`）**：运行 `python scripts/patch_vrm_physics_and_mtoon.py <in.vrm> <out.vrm> [--sync-char-dir <char_dir>]`，按真实 4×4 四元数世界矩阵审计并确保全部物理链静息态 `rest_penetrations = 0`（深置大半径躯干背墙胶囊 + 侧发碰撞组头/颈/胸/手臂 + 解剖半径腿/膝碰撞体；长发与飘带去掉 `center` 锁死，仅短刘海 `Fringe` 留 `center = neck`，配根-梢递减刚度与适度阻尼）；同时可选注入原生 VRM 1.0 MToon 流动天使环头发 MatCap、金属饰品 MatCap 与柔和边缘 Rim 光（网页及各 VRM 软件通用，且保持 `Face8K` 纯净匹配 22 面片）。若需进一步交互式拖拽微调胶囊碰撞体，可直接导入开源 **Unity + UniVRM 1.0 (`com.vrmc.vrm`)** 在 Play Mode 中实时调参并重新导出 VRM 1.0。
+   - **零几何损失精致三渲二资产升级与跨设备自适应渲染（`scripts/bake_face_sdf_blender.py` + `scripts/bake_anime_npr_vrm.py` + `assets/vrm-anime-npr.mjs`）**：
+     1. **无条纹 16-bit 面部 SDF 烘焙**：调用 `blender -b --python scripts/bake_face_sdf_blender.py -- --vrm <Final.vrm> --out-dir <sdf_out> --baker-repo <Anime-Face-SDF-Baker>`，自动锁定脸部主 UV 层并过滤 UV 拉伸缝三角形（`span > 0.12`），输出零条纹的 16-bit 双通道（`R=右光 / G=左光 / B=脸部遮罩`）与通用灰度 Face SDF 贴图（支持同时导入 Blender / Unity / Unreal / Three.js）。
+     2. **零损失资产内嵌与无损缓冲区压缩**：运行 `python scripts/bake_anime_npr_vrm.py --in <Final.vrm> --out <Final-NPR.vrm> --sdf <face_sdf_dual_16bit.png> --verify`，自动发现任意角色的脸/发/身/眼材质，**0 改动任何几何顶点位置（`0.000000 mm`）与 4K/8K 原图分辨率**：
+        - 嵌入 3 张跨角色通用数据图到 glTF `extras`：`AnimeFaceSDF_Dual`、`AnimeBodyNPR_Mask`（`R=金边金属 / G=布料折痕内线 / B=高饱和丝绸`）、`AnimeHairStrand_Mask`（`R=发丝高光脊 / G=发丝暗槽 / B=高光起伏`）；
+        - 对脸部做 65% 球面二次元法线平滑、无损提纯纯白眼白与虹膜通透度（可选微调嘴线与樱花下唇晕染），校准 MToon 彩色极细描边（`outlineLightingMixFactor = 0.78–0.80`、`0.00050–0.00060`，彻底消除白衣与银发上的杂乱黑线）与清透色相暗部；
+        - 自动垃圾回收替换贴图后的孤儿 `bufferViews` 并执行 `--verify` 逐项核验。
+     3. **通用 Three.js 自适应精致三渲二渲染管线（`assets/vrm-anime-npr.mjs`）**：
+        - 在 `stage.mjs` 开启 `powerPreference: 'high-performance'` 并调用 `installAnimeNPR(gltf, vrm, stage)`，支持任意嵌入或不嵌入 SDF/遮罩的 VRM 1.0；
+        - 采用高调清透正光（默认 `14°`、`58/42` 主补光比，彻底杜绝半黑半白斑驳）+ 解剖眼骨自校准 360° Face SDF + 暖樱花次表面散射 + 腮红 + 1/3 分辨率实时刘海阴影 + `GreaterDepth` 穿透眉睫 + 真实发丝天使环与发槽 + 金边金属/丝绸分层 + 零额外 Pass 菲涅耳边缘光（砍掉高耗时全身深度重绘）；
+        - 兼顾满血画质与全设备流畅：高画质保留原生 `devicePixelRatio` + `4× MSAA` + `1/4` 分辨率两遍柔光 + **FXAA 轮廓护边与边缘保护 CAS 锐化**（绝不把斜边/金边/蕾丝锐化成锯齿）；检测到纯 CPU 软渲染（WARP/SwiftShader）或运行时帧率 `< 22 FPS` 时自动无缝切换单 Pass 流畅直出模式，同时在底部悬浮控制条提供一键开关、柔光、灰底与光向预览。
 
 ## 五、VRM 1.0 精雕手部嫁接、零穿模与原画级 MToon 通用流水线
 0. **图生 3D 后一键嫁接精雕二次元手 + 手臂中轴自动居中（`scripts/graft_donor_hands.py`）**：
@@ -94,3 +104,5 @@
    - Blender 导出内核：`https://github.com/saturday06/VRM-Addon-for-Blender`
    - 网页渲染与物理运行时：`https://github.com/pixiv/three-vrm`
    - 约束与物理参考实现：`https://github.com/vrm-c/UniVRM`
+   - 面部 16-bit SDF 自动烘焙：`https://github.com/Timeless0720/Anime-Face-SDF-Baker`
+   - Three.js 二次元三渲二参考：`https://github.com/ZaneAtega/Three-js-Anime-Shader`、`https://github.com/lilxyzw/lilToon`
