@@ -106,15 +106,15 @@ JSON 示例（**无需手工预制 `.npy` 掩码**，脚本自动从正面正交
 2. **第 2 步（五官高清回写 + 自动 4 区域质检）**：跑一次 `pass2_face_reproject.py` 拿到 `face_zones_1to1.png`、`eye_1to1_compare.png`、`pass2-report.json`（含 `auto_flags`）与 4K 正/斜/侧实渲。
 3. **第 3 步（按 `auto_flags` 与热力图内部自检微调）**：AI 必须先读 `pass2-report.json["auto_flags"]` 并查看 `face_zones_1to1.png` 的红热力图与 4K `±38°`。若仍有眉毛/眼皮模糊、耳颊发际糊边、刘海串色、UV 裂纹或描边锯齿，**立即调整 JSON 参数重跑固定脚本一次**（不中途打断用户），确认 5 项视觉标准全部过关后，一次性向用户交付终版包。
 
-## 四、8K 高清图视觉质检防卡慢规范（`prepare_visual_qa.py` + 子代理隔离）
+## 四、8K 高清图视觉质检流程（`prepare_visual_qa.py` + 子代理读图）
 
-**核心原则**：8K 无损原图始终保存在磁盘上供 `pass2_face_reproject.py`、热力图计算与 Blender 渲染全精度使用；**严禁主会话直接 `read_file` 读取 `>2 MB` 的整张 4K/8K PNG**，否则历史消息每轮重传几十 MB 图片数据会导致首包响应飙升到 80–100+ 秒。
+8K 无损原图保留在磁盘供 `pass2_face_reproject.py`、热力图计算与 Blender 渲染全精度使用；视觉比对采用 **Coarse-to-Fine（全局概览 + 1:1 原像素局部特写）** 并由只读子代理独立完成读图：
 
-1. **Coarse-to-Fine（由粗到细）双轨出图**：
-   - 全局四视图 / 整身渲染图：通过 `scripts/prepare_visual_qa.py` 生成长边 `≤2048px`、质量 `92` 的 JPEG/WebP 全局概览图（单张约 `200–500 KB`），用于核对比例、轮廓与整体光影。
-   - 8K 局部细节比对：直接复用 `pass2_face_reproject.py` 产出的 `face_zones_1to1.png` / `eye_1to1_compare.png` / `oblique_1to1_qa.png`，或用 `scripts/prepare_visual_qa.py --config qa_job.json` 从磁盘上的 8K 原图与渲染图无损裁出 **1:1 原始像素左右特写对比图**（眼/眉/口/发际线/接缝，单张约 `200–500 KB`，局部有效清晰度高于直接喂整张 8K 图）。
+1. **生成轻量全局概览与 8K 1:1 局部特写**：
+   - 全局图：用 `scripts/prepare_visual_qa.py` 生成长边 `≤2048px`、质量 `92` 的 JPEG/WebP 概览图，用于核对比例、轮廓与整体光影。
+   - 局部细节：复用 `pass2_face_reproject.py` 产出的 `face_zones_1to1.png` / `eye_1to1_compare.png` / `oblique_1to1_qa.png`，或用 `scripts/prepare_visual_qa.py --config qa_job.json` 从 8K 原图与渲染图无损裁出 **1:1 原始像素左右对比图**（眼/眉/口/发际线/接缝）。
    ```powershell
-   # 仅生成全局轻量概览图（支持普通 Python 或 Blender 内置 Python 零依赖运行）
+   # 生成全局概览图（支持标准 Python 或 Blender 内置 Python 运行）
    & 'E:\steam\steamapps\common\Blender\blender.exe' -b --factory-startup --python-exit-code 1 -P scripts/prepare_visual_qa.py -- --overview work/final_front.png work/multiview_board.png --out-dir work/qa_preview
 
    # 同时生成全局概览 + 8K 1:1 无损局部特写对比板
@@ -140,6 +140,5 @@ JSON 示例（**无需手工预制 `.npy` 掩码**，脚本自动从正面正交
      ]
    }
    ```
-2. **子代理（Subagent）独立看图验收**：
-   - 凡需逐张比对渲染图、热力图与 1:1 眼眉特写时，主会话应派一个**一次性只读子代理**去 `read_file` 读取 `qa_manifest.json` 中的轻量概览图与 1:1 特写图，仅向主会话返回结构化的文字缺陷清单与 JSON 调参建议。
-   - 这样图片完全停留在子代理上下文内，主会话跑数百轮也能保持秒级响应，无需因图片堆积频繁 `/compact` 或重开会话。
+2. **子代理独立看图并返回文字报告**：
+   - 将 `qa_manifest.json` 中的概览图与 1:1 局部特写交给一次性只读子代理完成视觉核验，仅向主会话返回结构化缺陷清单与 JSON 调参建议。
