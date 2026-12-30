@@ -708,6 +708,13 @@ def main():
     if not texture.has_data or texture.size[0] == 0:
         raise ValueError(f"Target texture not loaded: {tex_name}")
     tw, th = int(texture.size[0]), int(texture.size[1])
+    min_tex_px = int(job.get("min_target_texture_px", 8192))
+    if not job.get("allow_low_res_texture", False) and min(tw, th) < min_tex_px:
+        raise ValueError(
+            f"PASS2_GATE_FAILED (Pre-flight): target_image '{texture.name}' is only {tw}x{th} (< {min_tex_px}px). "
+            f"Upscale base texture to 8K (8192x8192) before Pass 2 eye/brow reprojection to prevent blurry eyes, "
+            f"or explicitly set allow_low_res_texture=true only for quick drafts."
+        )
 
     # Load high-res reference image (Blender native, zero PIL!)
     ref_rgba = load_image_rgba_topdown(ref_path)
@@ -734,14 +741,14 @@ def main():
             render_size=render_size,
             model_eyes=model_eyes,
             feature_boxes=job.get("feature_boxes"),
-            ray_step_px=int(job.get("ray_step_px", 2)),
-            max_normal_angle_deg=float(job.get("max_normal_angle_deg", 72.0)),
+            ray_step_px=int(job.get("ray_step_px", 1)),
+            max_normal_angle_deg=float(job.get("max_normal_angle_deg", 78.0)),
             front_hair_guard_mm=float(job.get("front_hair_guard_mm", 12.0)),
         )
         mask_info["mode"] = "auto_front_raycast"
 
     # Close tiny enclosed steep-wall / micro-groove triangle gaps so +-38 deg views have zero vertical streaks
-    hole_hops = int(job.get("fill_mask_holes_hops", 2))
+    hole_hops = int(job.get("fill_mask_holes_hops", 4))
     filled_hole_tris = fill_enclosed_triangle_holes(tris, selected, hops=hole_hops)
     mask_info["filled_hole_triangles"] = filled_hole_tris
 
@@ -819,10 +826,46 @@ def main():
 
     sampled_rgb = bilinear_sample(ref_rgb, rx[valid], ry[valid])
     flat_rgb = tex_rgba[:, :, :3].reshape(-1, 3)
+
+    # Automatic skin-tone gain alignment (prevents pale/white halo patches around eye/mouth reprojection boxes)
+    skin_match_info = {"applied": False}
+    if job.get("auto_skin_color_match", True):
+        # Identify bright low-chroma skin pixels in both existing model texels and sampled reference texels
+        src_v = flat_rgb[ids[valid]]
+        lum_ref = 0.299 * sampled_rgb[:, 0] + 0.587 * sampled_rgb[:, 1] + 0.114 * sampled_rgb[:, 2]
+        lum_src = 0.299 * src_v[:, 0] + 0.587 * src_v[:, 1] + 0.114 * src_v[:, 2]
+        # Skin pixels: warm (R > G > B - 0.02), bright (0.62..0.96), moderate saturation (not white sclera, not green iris)
+        sat_ref = sampled_rgb.max(axis=1) - sampled_rgb.min(axis=1)
+        sat_src = src_v.max(axis=1) - src_v.min(axis=1)
+        skin_mask = (
+            (lum_ref > 0.62) & (lum_ref < 0.96) & (sat_ref > 0.04) & (sat_ref < 0.30) &
+            (sampled_rgb[:, 0] > sampled_rgb[:, 1] + 0.015) & (sampled_rgb[:, 1] > sampled_rgb[:, 2] - 0.02) &
+            (lum_src > 0.55) & (lum_src < 0.96) & (sat_src > 0.03) & (sat_src < 0.32) &
+            (src_v[:, 0] > src_v[:, 1] + 0.01)
+        )
+        if int(skin_mask.sum()) >= 200:
+            mod_med = np.median(src_v[skin_mask], axis=0)
+            ref_med = np.median(sampled_rgb[skin_mask], axis=0)
+            gain = np.clip(mod_med / np.maximum(ref_med, 1e-4), 0.82, 1.18)
+            # Apply gain smoothly weighted toward bright skin so dark lashes/pupils stay crisp
+            w_skin = np.clip((lum_ref - 0.38) / 0.40, 0.0, 1.0)[:, None]
+            sampled_rgb = np.clip(sampled_rgb * (1.0 - w_skin + w_skin * gain[None, :]), 0.0, 1.0)
+            # Also match ref_rgb copy used for QA boards so QA reflects true target skin tone
+            lum_full = 0.299 * ref_rgb[:, :, 0] + 0.587 * ref_rgb[:, :, 1] + 0.114 * ref_rgb[:, :, 2]
+            w_full = np.clip((lum_full - 0.38) / 0.40, 0.0, 1.0)[:, :, None]
+            ref_rgb = np.clip(ref_rgb * (1.0 - w_full + w_full * gain[None, None, :]), 0.0, 1.0)
+            skin_match_info = {
+                "applied": True,
+                "skin_texels": int(skin_mask.sum()),
+                "model_skin_median": [round(float(x), 4) for x in mod_med],
+                "ref_skin_median": [round(float(x), 4) for x in ref_med],
+                "gain": [round(float(x), 4) for x in gain],
+            }
+
     flat_rgb[ids[valid]] = flat_rgb[ids[valid]] * (1.0 - blend[:, None]) + sampled_rgb * blend[:, None]
 
     # Optional enclosed 1px UV-seam sliver inpaint inside reprojected islands (zero outward bleed)
-    seam_passes = int(job.get("uv_seam_inpaint_px", 1))
+    seam_passes = int(job.get("uv_seam_inpaint_px", 2))
     inpainted_slivers = inpaint_uv_seam_slivers(tex_rgba[:, :, :3], mask_2d, passes=seam_passes)
 
     # Write back while strictly preserving alpha channel
@@ -940,13 +983,24 @@ def main():
     bpy.ops.file.pack_all()
     bpy.ops.wm.save_as_mainfile(filepath=str(out_blend), check_existing=False, compress=True)
 
+    strict_zones = list(job.get("strict_zones", ["left_eye_brow", "right_eye_brow", "nose_mouth"]))
+    failed_critical = [
+        z for z in strict_zones
+        if z in zone_metrics and bool(zone_metrics[z].get("flagged", False))
+    ]
+    gate_status = "PASS" if not failed_critical else "FAIL"
+
     report = {
         "source_blend": str(src_blend),
         "output_blend": str(out_blend),
         "engine": scene.render.engine,
+        "gate_status": gate_status,
+        "strict_zones": strict_zones,
+        "failed_critical_zones": failed_critical,
         "target_image": texture.name,
         "texture_size": [tw, th],
         "reference_size": [rw, rh],
+        "skin_color_match": skin_match_info,
         "mask": mask_info,
         "unique_uv_texels": int(len(ids)),
         "written_texels": int(valid.sum()),
@@ -965,7 +1019,12 @@ def main():
     }
     report_path = out_dir / "pass2-report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("PASS2_REPROJECT_OK:", report_path)
+    if failed_critical:
+        print(f"PASS2_GATE_FAILED: critical zones flagged={failed_critical} | report={report_path}")
+        if job.get("strict_gate", True):
+            sys.exit(2)
+    else:
+        print("PASS2_REPROJECT_OK:", report_path)
 
 
 if __name__ == "__main__":

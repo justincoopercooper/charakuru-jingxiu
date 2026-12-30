@@ -94,13 +94,52 @@ JSON 示例（**无需手工预制 `.npy` 掩码**，脚本自动从正面正交
 - `toon_ink_thickness`（可选）：若 4K 下刘海细尖或眼角有黑锯齿，可同轮微调描边 `SOLIDIFY` 厚度。
 - `face_mask_npy`（可选）：仅在特殊局部需要手动指定多边形布尔数组时才传，平时留空走自动射线。
 
-### 自动正面 + 斜视 1:1 质检输出（所有角色通用）
+### 自动正面 + 斜视 1:1 质检输出与硬门禁阻断（所有角色通用）
+- **前置 8K 强制拦截**：`pass2_face_reproject.py` 默认校验目标贴图 `min(tw, th) >= 8192`（防止误拿混元原生 4K 贴图回写导致眼部发糊），并默认开启 `auto_skin_color_match: true`（自动对齐脸颊肤色增益消除眼下白斑）、`ray_step_px: 1`、`fill_mask_holes_hops: 4`、`uv_seam_inpaint_px: 2`。
 - **`face_zones_1to1.png`**：自动按双瞳距离切出 4 行不缩放 1:1 局部板（`left_eye_brow` / `right_eye_brow` / `ears_hairline` / `nose_mouth`），每行 3 列：**`参考图 | 3D 4K 实渲 | 像素差异红热力图`**，最左侧竖条绿=达标、红=告警。
 - **`oblique_1to1_qa.png`**：自动将 3D 双瞳投影到 `±38°` 斜视相机，裁出不缩放 1:1 的左 38° + 右 38° 眼眉特写板，专抓正面隐藏但斜视暴露的虹膜竖纹、眼窝陡壁模糊与刘海背面串色。
-- **`pass2-report.json["zone_metrics"]` & `["auto_flags"]`**：自动记录 4 区域的 `mae / p95 / high_diff_pct` 指标及超标告警和建议调参方向。AI 必须同时核验 `auto_flags`、`face_zones_1to1.png` 与 `oblique_1to1_qa.png`，全部达标再交终版。
+- **`pass2-report.json["gate_status"]` 硬门禁阻断**：若 `left_eye_brow` / `right_eye_brow` / `nose_mouth` 任一区域 `flagged: true`，脚本会输出 **`PASS2_GATE_FAILED`** 并以退出码 `2` 终止（`strict_gate: true` 默认开启），严禁无视红灯或跳过查看 `face_zones_1to1.png` 直接向用户呈交锁版。
 
 ## 三、自主闭环执行节奏（单次委托内自动完成，最多 3 轮）
 
 1. **第 1 步（提取与评估）**：跑一次 `multiview_batch.py` 拿到四视图差值板与轮廓 IoU，肉眼同时核对正/左/右/背。若轮廓与纵深已达标，直接跳入 Pass 2；否则计算形变 delta 写回并复验一次。
 2. **第 2 步（五官高清回写 + 自动 4 区域质检）**：跑一次 `pass2_face_reproject.py` 拿到 `face_zones_1to1.png`、`eye_1to1_compare.png`、`pass2-report.json`（含 `auto_flags`）与 4K 正/斜/侧实渲。
 3. **第 3 步（按 `auto_flags` 与热力图内部自检微调）**：AI 必须先读 `pass2-report.json["auto_flags"]` 并查看 `face_zones_1to1.png` 的红热力图与 4K `±38°`。若仍有眉毛/眼皮模糊、耳颊发际糊边、刘海串色、UV 裂纹或描边锯齿，**立即调整 JSON 参数重跑固定脚本一次**（不中途打断用户），确认 5 项视觉标准全部过关后，一次性向用户交付终版包。
+
+## 四、8K 高清图视觉质检防卡慢规范（`prepare_visual_qa.py` + 子代理隔离）
+
+**核心原则**：8K 无损原图始终保存在磁盘上供 `pass2_face_reproject.py`、热力图计算与 Blender 渲染全精度使用；**严禁主会话直接 `read_file` 读取 `>2 MB` 的整张 4K/8K PNG**，否则历史消息每轮重传几十 MB 图片数据会导致首包响应飙升到 80–100+ 秒。
+
+1. **Coarse-to-Fine（由粗到细）双轨出图**：
+   - 全局四视图 / 整身渲染图：通过 `scripts/prepare_visual_qa.py` 生成长边 `≤2048px`、质量 `92` 的 JPEG/WebP 全局概览图（单张约 `200–500 KB`），用于核对比例、轮廓与整体光影。
+   - 8K 局部细节比对：直接复用 `pass2_face_reproject.py` 产出的 `face_zones_1to1.png` / `eye_1to1_compare.png` / `oblique_1to1_qa.png`，或用 `scripts/prepare_visual_qa.py --config qa_job.json` 从磁盘上的 8K 原图与渲染图无损裁出 **1:1 原始像素左右特写对比图**（眼/眉/口/发际线/接缝，单张约 `200–500 KB`，局部有效清晰度高于直接喂整张 8K 图）。
+   ```powershell
+   # 仅生成全局轻量概览图（支持普通 Python 或 Blender 内置 Python 零依赖运行）
+   & 'E:\steam\steamapps\common\Blender\blender.exe' -b --factory-startup --python-exit-code 1 -P scripts/prepare_visual_qa.py -- --overview work/final_front.png work/multiview_board.png --out-dir work/qa_preview
+
+   # 同时生成全局概览 + 8K 1:1 无损局部特写对比板
+   & 'E:\steam\steamapps\common\Blender\blender.exe' -b --factory-startup --python-exit-code 1 -P scripts/prepare_visual_qa.py -- --config work/qa_job.json
+   ```
+   `qa_job.json` 示例：
+   ```json
+   {
+     "out_dir": "qa_preview",
+     "max_edge": 2048,
+     "quality": 92,
+     "format": "jpg",
+     "overviews": ["final_front.png", "multiview_board.png"],
+     "crops": [
+       {
+         "name": "left_eye",
+         "ref": "../00_FourViews_8K/head_front_8k.png",
+         "render": "final_front.png",
+         "ref_box": [0.30, 0.36, 0.48, 0.46],
+         "render_box": [0.30, 0.36, 0.48, 0.46],
+         "lossless_png": true
+       }
+     ]
+   }
+   ```
+2. **子代理（Subagent）独立看图验收**：
+   - 凡需逐张比对渲染图、热力图与 1:1 眼眉特写时，主会话应派一个**一次性只读子代理**去 `read_file` 读取 `qa_manifest.json` 中的轻量概览图与 1:1 特写图，仅向主会话返回结构化的文字缺陷清单与 JSON 调参建议。
+   - 这样图片完全停留在子代理上下文内，主会话跑数百轮也能保持秒级响应，无需因图片堆积频繁 `/compact` 或重开会话。

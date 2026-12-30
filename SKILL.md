@@ -22,7 +22,9 @@ description: Charakuru 精修全流程技能（原 charakuru-jianmo）：把 Cha
 2. **先自动质检、再实拍特写、最后才交付用户（禁止把人工当测试员）**：
    - 第 4 关任何 VRM 导出后，**必须**先运行 `node scripts/audit_vrm_full_gates.mjs <final.vrm>` 跑完 6 道全自动门禁（开放网格法线翻转、配饰悬空距离、4×4 零静息穿插与碰撞体/驱动桥连续性、9 动作真实蒙皮 4 射线穿模、头发与裙摆边拉伸撕裂、深蹲膝盖净空与转圈/走路物理灵动度）；**任一红灯直接自动修通，严禁带伤交付**。
    - 6 门禁全绿后，浏览器实拍验收**必须同时覆盖特写与全身**（缺一不可）：① 脸部+下巴+领结 3/4 特写；② 左右纯正侧面特写（查鬓角弧度与前后蝴蝶结悬空/穿发）；③ 背面 3/4 发饰特写；④ `走路` / `VRMA_02 (打招呼深蹲正面+侧前 & 挥手)` / `VRMA_05 (转圈中段)` / `VRMA_07 (下蹲)` 全身实拍。
-3. **五条通用硬红线（跨所有角色生效）**：
+3. **七条通用硬红线（跨所有角色生效）**：
+   - **8K 视觉质检防上下文膨胀与子代理隔离（Coarse-to-Fine 双轨协议）**：**严禁主会话直接 `read_file` 读取 `>2 MB` 的 4K/8K 整张原图 PNG**（历史上下文堆积几十至上百 MB 大图会把每轮首包响应拖慢至 80–100+ 秒并极易引发断连卡死）。8K 无损原图始终留在磁盘供脚本与 Blender 全精度计算；视觉核验一律遵循两步：① 用 `scripts/prepare_visual_qa.py`（或 `pass2_face_reproject.py` 自动产出的 `face_zones_1to1.png` / `eye_1to1_compare.png` / `oblique_1to1_qa.png`）生成 **长边 `≤2048px` 高画质 JPEG/WebP 全局概览图（约 200–500 KB）** + **从 8K 原图与渲染图无损裁出的 1:1 原像素局部特写对比图（眼/眉/口/接缝，约 200–500 KB）**；② 视觉比对优先**委派一次性只读子代理（Subagent）独立读图**并返回结构化文字缺陷清单与调参建议，让图片留在子代理内不污染主会话历史（若主会话确需亲自看图，锁版后及时提醒执行 `/compact` 卸载历史旧图）。
+   - **第 1 关 Pass 2 8K 脸部硬门禁（严禁带糊眼/杂碎/白斑呈交锁版）**：运行 `scripts/pass2_face_reproject.py` 前，目标贴图**必须先升频至 8K（`8192×8192`）**（脚本默认拦截 `< 8192`）；默认开启 `auto_skin_color_match: true`（杜绝眼框边界白斑）、`ray_step_px: 1`、`fill_mask_holes_hops: 4`、`uv_seam_inpaint_px: 2` 及正面五官区 `ToonInkWidth=0`；眼部 `feature_boxes` 需放宽 `front_hair_guard_mm` / `max_normal_angle_deg` 以完整覆盖混元陡峭眼窝壁与微凸睫毛脊。呈交中性头模锁版前，**必须同时满足**：① `pass2-report.json["gate_status"] == "PASS"`（`left_eye_brow` / `right_eye_brow` / `nose_mouth` 全绿，脚本退出码 `0`，红灯会直接 `PASS2_GATE_FAILED` 阻断）；② 肉眼放大核验 `face_zones_1to1.png` 红热力图、`eye_1to1_compare.png` 与 `oblique_1to1_qa.png` 确认无模糊、无眼周杂碎、无白斑。
    - **长发防穿模先后顺序**：长发角色必须在第 3 关（绑骨前）运行 `scripts/gate3_long_hair_drape.py` 清除静态预埋穿模，严禁指望第 4 关物理或 GPU 逐顶点硬推把天生嵌在躯干里的头发“掏出来”。
    - **严禁对开放/双层网格跑全局 `recalc_face_normals()`**：对 `Body`（开放裙摆/双层外套）或切掉脸孔后的 `HeadHair_NoMorph` 跑全局重算法线，会把近半裙摆或下巴底面翻成反面，导致 MToon 渲染出大块灰斑或下巴灰条；只允许对封闭小饰品（如发夹）定向校正外法线。
    - **严禁 `>4` 骨权重截断**：头发与 8 列裙摆均须采用严格双线性 2×2（每顶点恒 `≤4` 骨）连续权重，彻底杜绝 glTF 4 骨截断引发的 `60x` 接缝撕裂。
