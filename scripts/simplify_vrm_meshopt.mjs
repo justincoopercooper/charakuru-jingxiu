@@ -1,25 +1,30 @@
 #!/usr/bin/env node
 /**
- * Universal VRM 1.0 Lossless Meshoptimizer Pipeline (charakuru-jingxiu Gate 4 final step).
+ * VRM 1.0 mesh simplification and buffer compaction (charakuru-jingxiu Gate 4).
  *
- * Keeps Hunyuan 500k crisp facial/bang/hand fidelity while cutting polycount ~3.7x,
- * GPU vertices ~3x, file size ~4x (~25-30 MB), and hair morph load ~27x, with FULL MToon
- * colored outlines preserved and ZERO black triangle artifacts.
+ * Simplifies non-morph hair/body/bows and preserves authored materials.
+ * Use --compact-only to keep all referenced geometry and just reclaim unused buffers.
  *
  * Usage:
- *   node simplify_vrm_meshopt.mjs <input.vrm> <output.vrm>
+ *   node simplify_vrm_meshopt.mjs <input.vrm> <output.vrm> [--compact-only]
  *
- * Requires: npm install meshoptimizer (in script dir or NODE_PATH)
+ * Simplification requires meshoptimizer (in node_modules or NODE_PATH).
  */
 import fs from 'node:fs';
-import { MeshoptSimplifier } from 'meshoptimizer';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
-await MeshoptSimplifier.ready;
-
-const [IN_VRM, OUT_VRM] = process.argv.slice(2);
-if (!IN_VRM || !OUT_VRM) {
-  console.error('Usage: node simplify_vrm_meshopt.mjs <input.vrm> <output.vrm>');
+const [IN_VRM, OUT_VRM, ...flags] = process.argv.slice(2);
+if (!IN_VRM || !OUT_VRM || flags.length > 1 || (flags.length && flags[0] !== '--compact-only')) {
+  console.error('Usage: node simplify_vrm_meshopt.mjs <input.vrm> <output.vrm> [--compact-only]');
   process.exit(1);
+}
+const compactOnly = flags[0] === '--compact-only';
+let MeshoptSimplifier;
+if (!compactOnly) {
+  const modulePath = createRequire(import.meta.url).resolve('meshoptimizer');
+  ({ MeshoptSimplifier } = await import(pathToFileURL(modulePath)));
+  await MeshoptSimplifier.ready;
 }
 
 // Verified golden error caps: prevents inverted triangles / black MToon outline flecks on crown, back hair & coat!
@@ -167,56 +172,7 @@ function compactPrimitiveVertices(pr, newIndices) {
   return newVCnt;
 }
 
-// 1. Detach large non-face hair primitives from facial morph targets (0 morphs, 0 Blender re-export)
-for (let mi = 0; mi < gltf.meshes.length; mi++) {
-  const m = gltf.meshes[mi];
-  if (!m.primitives || m.primitives.length < 2) continue;
-  const keep = [];
-  const move = [];
-  for (const pr of m.primitives) {
-    const vCnt = gltf.accessors[pr.attributes.POSITION].count;
-    const matName = pr.material !== undefined ? (gltf.materials[pr.material].name || '') : '';
-    const isFace = /face|eyelid|lip|oral|eye|lash|teeth|tongue/i.test(matName);
-    if (pr.targets && pr.targets.length > 0 && vCnt > 50000 && !isFace) {
-      const clean = JSON.parse(JSON.stringify(pr));
-      delete clean.targets;
-      move.push({ clean, matName, vCnt });
-    } else {
-      keep.push(pr);
-    }
-  }
-  if (move.length && keep.length) {
-    m.primitives = keep;
-    const refNodes = gltf.nodes.map((n, idx) => (n.mesh === mi ? idx : -1)).filter((x) => x >= 0);
-    for (const item of move) {
-      const newMeshIdx = gltf.meshes.length;
-      gltf.meshes.push({ name: `${m.name}_HairNoMorph`, primitives: [item.clean] });
-      for (const origNi of refNodes) {
-        const origNode = gltf.nodes[origNi];
-        const newNode = { name: `${origNode.name}_HairNoMorph`, mesh: newMeshIdx };
-        for (const k of ['skin', 'translation', 'rotation', 'scale', 'matrix']) {
-          if (origNode[k] !== undefined) newNode[k] = JSON.parse(JSON.stringify(origNode[k]));
-        }
-        const newNi = gltf.nodes.length;
-        gltf.nodes.push(newNode);
-        gltf.scenes[0].nodes.push(newNi);
-      }
-    }
-  }
-}
-
-// 2. Keep Hair/Body/Bow MToon colored outlines ON; disable ONLY Face8K inner-face outline
-for (const mat of gltf.materials || []) {
-  if (/Face8K/i.test(mat.name || '')) {
-    const ext = mat.extensions?.VRMC_materials_mtoon;
-    if (ext) {
-      ext.outlineWidthMode = 'none';
-      ext.outlineWidthFactor = 0.0;
-    }
-  }
-}
-
-// 3. Attribute-aware LockBorder simplification + vertex compaction on Hair, Body, and Cloth3D Bows
+// Attribute-aware LockBorder simplification on eligible Hair, Body, and Cloth3D Bows.
 let totalTrisBefore = 0;
 let totalTrisAfter = 0;
 let totalVertsAfter = 0;
@@ -227,14 +183,16 @@ for (let mi = 0; mi < gltf.meshes.length; mi++) {
     const pr = m.primitives[pi];
     const matName = pr.material !== undefined ? (gltf.materials[pr.material].name || '') : '';
     const idxAcc = gltf.accessors[pr.indices];
-    const trisBefore = idxAcc.count / 3;
     const vBefore = gltf.accessors[pr.attributes.POSITION].count;
+    const isTriangleList = (pr.mode ?? 4) === 4;
+    const trisBefore = isTriangleList ? (idxAcc?.count ?? vBefore) / 3 : 0;
     totalTrisBefore += trisBefore;
 
     const isHair = /HeadHair/i.test(matName);
     const isBody = /Body/i.test(matName) && !/Bow/i.test(matName);
     const isBow  = /Bow/i.test(matName) && trisBefore > 8000;
-    if (!isHair && !isBody && !isBow) {
+    // Morph deltas are indexed by the original vertices, including zero-delta regions.
+    if (compactOnly || pr.targets?.length || !idxAcc || !isTriangleList || (!isHair && !isBody && !isBow)) {
       totalTrisAfter += trisBefore;
       totalVertsAfter += vBefore;
       continue;
@@ -289,7 +247,7 @@ for (let mi = 0; mi < gltf.meshes.length; mi++) {
   }
 }
 
-// 4. Garbage-collect unreferenced bufferViews to shrink VRM size ~4x
+// Garbage-collect unreferenced bufferViews without changing active accessor indices.
 const allBin = Buffer.concat(newBufParts);
 const usedAcc = new Set();
 function markAcc(idx) { if (idx !== undefined && idx !== null) usedAcc.add(idx); }
@@ -381,6 +339,6 @@ bHdr.writeUInt32LE(0x004e4942, 4);
 fs.writeFileSync(OUT_VRM, Buffer.concat([hdr, jHdr, jsonBuf, bHdr, finalBin]));
 console.log(
   `TOTAL: tris ${totalTrisBefore.toLocaleString()} -> ${totalTrisAfter.toLocaleString()} ` +
-  `(${(totalTrisBefore / totalTrisAfter).toFixed(2)}x lighter!), verts=${totalVertsAfter.toLocaleString()}, ` +
+  `verts=${totalVertsAfter.toLocaleString()}, ` +
   `size=${(fs.statSync(OUT_VRM).size / 1024 / 1024).toFixed(2)} MB`
 );

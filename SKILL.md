@@ -5,31 +5,39 @@ description: Charakuru 精修全流程技能（原 charakuru-jianmo）：把 Cha
 
 # Charakuru × 3D 建模精修
 
-本技能结合 **`3d-jianmo`**（8K 超分四视图、混元 500k 高模、全视角精修、赛璐璐 Toon 美化）与 **`Charakuru`**（工作台、VRM 1.0 标准人型绑骨、物理、VRM 1.0 导出），按四关独立推进：每一关在独立目录完成并由用户确认锁版后，再进入下一关。
+结合 **`3d-jianmo`**（8K 超分四视图、混元 500k 高模、全视角精修、赛璐璐 Toon 美化）与 **`Charakuru`**（工作台、VRM 1.0 绑骨与物理导出），按四关独立推进；每关在独立目录完成并通过硬门禁与实拍复核后锁版进入下一关。
 
-## 四关总流程
+**工作台同步规则**：每个新角色必须通过 `POST http://127.0.0.1:8766/api/characters` 创建独立 8 位 ID 目录（禁手搓或复用其他角色目录）；终版 VRM 通过 `D:\charakuru\public\review-vrm.mjs` 的 `registerReviewVRM()` 注册并确认 `readProject()` 零报错。全程 Blender 色彩管理使用 `Standard`（非 `AgX`）。
 
-| 关卡 | 核心做法与主脚本 | 详细手册 | 过关交付物 |
+## 四关唯一主干流程
+
+| 关卡 | 唯一主脚本链路 | 详细手册 | 硬门禁与过关交付物 |
 | :--- | :--- | :--- | :--- |
-| **第 1 关：头部全流程** | 原设四视图超分（`scripts/sr_views.py`）→ 混元 3D V3.6 `500k` 8K PNG → Pass 1–2 中性校形与 8K 五官回写（`scripts/multiview_batch.py`、`scripts/pass2_face_reproject.py`）→ Pass 3 8K 无刘海开窗 + 连贯超分原发丝（`scripts/pass3_open_topology.py`）→ Pass 4 VRoid 切向滑移表情 + 水密 3D 唇腔 + `<100 MB` 无损瘦身（`scripts/pass4_expressions.py`） | [fast-neutral.md](references/fast-neutral.md)<br>[neutral-gate.md](references/neutral-gate.md)<br>[expressions.md](references/expressions.md) | 4K 中性图 + 6 视角表情板（`reset_err_mm = 0.0`）+ `60–95 MB` 紧凑头部 `.blend` |
-| **第 2 关：身体独立美化** | 身体 T-pose 四视图超分 → 混元 500k 原高模（跳过全身 `Instant Meshes`）→ `scripts/multiview_batch.py` 全包围盒校形 → 底图超分与四视图参考图色彩校准 → `scripts/gate2_body_toon.py`（85% 亮面分位肤色对齐 + `#FFFFFF` 透传赛璐璐） | [body-rig-vrm.md](references/body-rig-vrm.md) | 「参考图 vs 美化前 vs 美化后」对比板 + 四视图 + 1:1 手部/胸口特写 + 身体母版 `.blend` |
-| **第 3 关：头身无损衔接** | `scripts/gate3_join_fit.py` + **`scripts/gate3_long_hair_drape.py`**（长发角色**必须**在绑骨前先做带 3D 头/下巴/脖颈 `0.0 mm` 保护区与肩前鬓角保留的背部表层垂坠；短发自动跳过）→ 参考图实测比例 + 立体配饰贴合（领结贴领、发结飘带贴后发外脊 `15 mm`、零悬空） | [body-rig-vrm.md](references/body-rig-vrm.md) | 正/侧/背接缝图 + 下巴/左右侧鬓角/蝴蝶结特写 + `compress=True` 整身静态 `.blend` |
-| **第 4 关：绑骨、物理与 VRM 1.0** | 复用 Charakuru VRM 1.0 标准人型骨架投权 → `scripts/graft_donor_hands.py` 嫁接精雕手 → **长发与 8 列裙摆双线性 2×2（恒 ≤4 骨）无撕裂权重** → 深置大半径躯干背墙胶囊 + 平滑 8 列裙摆过渡驱动桥 + 解剖腿/膝碰撞体 + 纯原生 VRM 1.0 丝滑物理（长发/飘带删 `center`）→ Cycles `EMIT` 烘焙 MToon → `scripts/simplify_vrm_meshopt.mjs` + `scripts/add_face_cards_vrm.py` + `scripts/patch_vrm_physics_and_mtoon.py` → **零几何损失精致三渲二资产升级（`scripts/bake_face_sdf_blender.py` + `scripts/bake_anime_npr_vrm.py` + 通用自适应渲染器 `assets/vrm-anime-npr.mjs`）** → **交付前必跑 `scripts/audit_vrm_full_gates.mjs` 6 门禁全自动审计 + 强制特写/全身浏览器实拍** | [body-rig-vrm.md](references/body-rig-vrm.md) | **6 门禁全绿报告** + 脸/下巴/纯正侧蝴蝶结/背侧发饰特写 + 走路/打招呼深蹲/转圈/下蹲全身实拍 + **`25–48 MB` 满血精致三渲二 `.vrm`** 并同步回工作台 |
+| **第 1 关：头部** | `sr_views.py`（仅含头+五官+头发+头饰，禁含衣领/肩部）→ 混元 500k 8K → `gate1_init_head.py`（归一至 `IPD ~ 75–95 mm`、2 槽 `Head_Toon + ToonInk`）→ Pass 1 `multiview_batch.py` + 必要时 `face_rbf.py`（纯原图 3D 锁颈）→ Pass 2 `pass2_face_reproject.py`（≤2 轮）→ Pass 3 `pass3_open_topology.py` → Pass 4 `pass4_expressions.py` → `audit_gate1_head.py` + `prepare_visual_qa.py` | [fast-neutral.md](references/fast-neutral.md)<br>[neutral-gate.md](references/neutral-gate.md)<br>[expressions.md](references/expressions.md) | 9 项硬审计全绿（`reset_err_mm = 0`）+ 子代理 1:1 读图 PASS + 4K 中性脸型叠图 + 6 视角表情板 |
+| **第 2 关：身体** | `sr_views.py`（无头 T-pose：纯肤色脖颈柱 + 完整衣领/服装/四肢，彻底去除头/脸/垂发）→ 混元 500k 原高模 → `multiview_batch.py`（四视图热力图 + 5 项体型比）→ `gate2_body_toon.py`（对齐原画色板与 85% 分位肤色） | [body-rig-vrm.md](references/body-rig-vrm.md) | 参考 vs 美化对比板 + 四视图热力图 + 1:1 手部特写 + 身体母版 `.blend` |
+| **第 3 关：头身衔接** | `gate3_join_fit.py` + `gate3_long_hair_drape.py`（长发背部垂坠，短发自动跳过）→ 立体配饰贴合（领结 `<5 mm`、后发结贴外脊）→ **`clean_head_body_seam.py`**（删头模残留金领碎片与双层颈筒 + 清 `Body` 颈柱肩骨残权 + 挤出 2 圈刚性 `head=1.0` 颈顶内封口 + 导出 `--export-uv-masks`）→ **`audit_and_calibrate_proportions.py --enforce`**（绑骨前把头身比/腿长/腰身校准到位，缩头仅联动径向缩颈） | [body-rig-vrm.md](references/body-rig-vrm.md) | 整身四视角统一光照图 + 颈颌/配饰特写 + 比例达标单层净颈 `.blend` + `uv_tris.json` |
+| **第 4 关：绑骨与 VRM** | 承接工作台 `work\weighted.blend`（离线兜底通过 4 条 T-pose 解剖断言）→ `graft_donor_hands.py`（嫁接 `DonorBody_1` 5 指手 + 无损袖口 UV 重涂 + `11 cm` 前臂内芯 + `sleeve_overlap >= 6.0 cm`）→ `fix_standing_posture.py` → 双线性 2×2（恒 `≤4` 骨）发/裙权重 + 原生 VRM 1.0 物理与深置躯干胶囊 → **`bake_toon_emit_4k.py --uv-masks <uv_tris.json>`**（隔离目标防互相烤黑 + 自动回填未烘焙黑像素 + 精确 UV 遮罩 1:1 对齐 `Face8K` 肤色）→ `add_face_cards_vrm.py` → `bake_face_sdf_blender.py` + `bake_anime_npr_vrm.py --sdf` → **`apply_pro_anime_mtoon.py`**（唯一 MToon 出口）→ `simplify_vrm_meshopt.mjs`（锁脸 0 减面、`total_tris <= 350k`）→ **`audit_vrm_full_gates.mjs`**（8 门禁）→ **`qa_neck_xray.mjs`** + `capture_charakuru_stage.mjs` | [body-rig-vrm.md](references/body-rig-vrm.md) | **8 门禁全绿** + X 光 4 格 + 颈颌 8 视角 + 手腕 3 视角 + 舞台 30 视角（0 错）+ `25–50 MB` 60 FPS `.vrm` 同步回工作台 |
 
-## 通用执行约定与自动化质检红线
+## 六条核心底层铁律
 
-1. **只读母版与独立工作目录**：每一关在本地独立目录自主执行，保留上一关封存母版与旧版 `.vrm` 备份；全流程 Blender 色彩管理使用 `Standard`（非 `AgX`）。
-2. **先自动质检、再实拍特写、最后才交付用户（禁止把人工当测试员）**：
-   - 第 4 关任何 VRM 导出后，**必须**先运行 `node scripts/audit_vrm_full_gates.mjs <final.vrm>` 跑完 6 道全自动门禁（开放网格法线翻转、配饰悬空距离、4×4 零静息穿插与碰撞体/驱动桥连续性、9 动作真实蒙皮 4 射线穿模、头发与裙摆边拉伸撕裂、深蹲膝盖净空与转圈/走路物理灵动度）；**任一红灯直接自动修通，严禁带伤交付**。
-   - 6 门禁全绿后，浏览器实拍验收**必须同时覆盖特写与全身**（缺一不可）：① 脸部+下巴+领结 3/4 特写；② 左右纯正侧面特写（查鬓角弧度与前后蝴蝶结悬空/穿发）；③ 背面 3/4 发饰特写；④ `走路` / `VRMA_02 (打招呼深蹲正面+侧前 & 挥手)` / `VRMA_05 (转圈中段)` / `VRMA_07 (下蹲)` 全身实拍。
-3. **七条通用硬红线（跨所有角色生效）**：
-   - **8K 视觉质检采用 Coarse-to-Fine 双轨 + 子代理读图**：8K 无损原图留在磁盘供脚本与 Blender 全精度计算；视觉核验用 `scripts/prepare_visual_qa.py`（或 `pass2_face_reproject.py` 产出的 `face_zones_1to1.png` / `eye_1to1_compare.png` / `oblique_1to1_qa.png`）生成 **长边 `≤2048px` 全局概览图** + **8K 1:1 原像素局部特写对比图（眼/眉/口/接缝）**，并委派一次性只读子代理完成读图比对、仅向主会话返回结构化文字缺陷清单与调参建议。
-   - **第 1 关 Pass 2 8K 脸部硬门禁（严禁带糊眼/杂碎/白斑呈交锁版）**：运行 `scripts/pass2_face_reproject.py` 前，目标贴图**必须先升频至 8K（`8192×8192`）**（脚本默认拦截 `< 8192`）；默认开启 `auto_skin_color_match: true`（杜绝眼框边界白斑）、`ray_step_px: 1`、`fill_mask_holes_hops: 4`、`uv_seam_inpaint_px: 2` 及正面五官区 `ToonInkWidth=0`；眼部 `feature_boxes` 需放宽 `front_hair_guard_mm` / `max_normal_angle_deg` 以完整覆盖混元陡峭眼窝壁与微凸睫毛脊。呈交中性头模锁版前，**必须同时满足**：① `pass2-report.json["gate_status"] == "PASS"`（`left_eye_brow` / `right_eye_brow` / `nose_mouth` 全绿，脚本退出码 `0`，红灯会直接 `PASS2_GATE_FAILED` 阻断）；② 肉眼放大核验 `face_zones_1to1.png` 红热力图、`eye_1to1_compare.png` 与 `oblique_1to1_qa.png` 确认无模糊、无眼周杂碎、无白斑。
-   - **长发防穿模先后顺序**：长发角色必须在第 3 关（绑骨前）运行 `scripts/gate3_long_hair_drape.py` 清除静态预埋穿模，严禁指望第 4 关物理或 GPU 逐顶点硬推把天生嵌在躯干里的头发“掏出来”。
-   - **严禁对开放/双层网格跑全局 `recalc_face_normals()`**：对 `Body`（开放裙摆/双层外套）或切掉脸孔后的 `HeadHair_NoMorph` 跑全局重算法线，会把近半裙摆或下巴底面翻成反面，导致 MToon 渲染出大块灰斑或下巴灰条；只允许对封闭小饰品（如发夹）定向校正外法线。
-   - **严禁 `>4` 骨权重截断**：头发与 8 列裙摆均须采用严格双线性 2×2（每顶点恒 `≤4` 骨）连续权重，彻底杜绝 glTF 4 骨截断引发的 `60x` 接缝撕裂。
-   - **长发物理保持纯原生 VRM 1.0**：长发与飘带去掉 `center` 锁死并配深置大半径躯干背墙胶囊（中心前移进胸腔防前倾翻折），前端 JS 仅保留通用 14 传感器手-裙避让 + 4 胶囊腿-裙顺滑避让，严禁对头发做 JS 逐顶点硬推或强制四元数覆盖。
-   - **零几何损失精致三渲二资产化（跨软件通用 + 网页自适应流畅）**：在已锁版的最终 VRM 基础上，通过 `scripts/bake_face_sdf_blender.py`（剔除 UV 拉伸缝三角形 `span > 0.12` 防条纹）烘焙 16-bit 双通道面部 SDF，再跑 `scripts/bake_anime_npr_vrm.py --verify` 零顶点位移（`0.000000 mm`）嵌入 Face SDF + 自动提取的身体/发丝多通道 NPR 遮罩并回收旧贴图孤儿缓冲；网页端挂载 `assets/vrm-anime-npr.mjs`（`4× MSAA` + FXAA 轮廓护边 + 边缘保护 CAS + 零额外 Pass 菲涅耳边缘光 + 1/3 屏刘海深度 + 帧率看门狗自动分档），确保独显满血无锯齿、核显与软渲染同样流畅。
-   - **单轮闭环**：发现问题优先按根因一次修全并复跑 6 门禁，再呈现给用户；每个新角色开启独立干净会话。
+1. **单层净颈与刚性 `head=1.0` 收口（`clean_head_body_seam.py`）**：
+   - 头模残留的**孤立衣领/金边碎片**与**纯 `head` 权重双层颈筒**必须在进第 4 关前彻底删除（不触碰任何 `Hair_Back / FrontLock` 头发骨顶点）。
+   - `Body` 颈柱必须剥离全部 `shoulder / upper_arm` 残权，改为平滑 `upperChest → neck → head` 渐变；**禁止把 `neck` 权重顶点强拉进下巴**，正确封口方式是从 `Body` 颈顶开放边环垂直挤出 2 圈 **100% 锁死 `head=1.0` 权重**的内延收口（与下巴零相对位移）。
+2. **单一烘焙与 MToon 出口（禁多层叠滤镜）**：
+   - `Face8K` 是全角色唯一肤色基准；`bake_toon_emit_4k.py --uv-masks` 执行隔离烘焙 + 未烘焙黑像素原图回填 + 精确 UV 遮罩 1:1 统一颈/手/下巴肤色（弃用脆弱 `R-B` 阈值）。
+   - 主材质参数、天使环 MatCap、边缘光与细描边（`0.00072–0.00090`, `mix 0.46–0.50`, 3D 低反射锚点 `base 0.80–0.84`）统一由 `apply_pro_anime_mtoon.py` 出口定版。
+3. **无损手腕-袖口与前置人体比例**：
+   - `graft_donor_hands.py` 无损重涂袖口误画肤色 UV（不删面留破洞）+ `11 cm` 前臂内芯 + `sleeve_overlap >= 6.0 cm` 硬断言。
+   - `audit_and_calibrate_proportions.py --enforce` 在第 3 关锁版前完成；离线骨架须满足：双臂水平误差 `<1.5 cm`、`(upperArm+lowerArm)/H ∈ [0.265, 0.295]`、`upperArm/lowerArm ∈ [0.92, 1.08]`、`|upperLeg_x|/H ∈ [0.036, 0.048]`、颈长占比 `[0.038, 0.060]`。
+4. **法线与权重安全**：
+   - 严禁对开放/双层网格（`Body`、`HeadHair_NoMorph`）跑全局 `recalc_face_normals()`。
+   - 头发与 8 列裙摆均采用严格双线性 2×2（每顶点恒 `≤4` 骨）权重；长发与飘带去掉 `center` 锁死，配深置大半径躯干背墙胶囊。
+5. **先 8 门禁 + X 光拆层实拍，再交付用户**：
+   - 每次导出必跑 `node scripts/audit_vrm_full_gates.mjs <final.vrm>`（Gate 1 法线/贴合、Gate 2 4×4 零穿插/驱动桥、Gate 3 9 动作头发穿模、Gate 4 边拉伸撕裂、Gate 5 深蹲膝盖净空、Gate 6 物理灵动度、**Gate 7 硬 FAIL：未烘焙黑像素 `>1.5%` 或脸颈肤色 `ΔRGB>14`**、**Gate 8 硬 FAIL：颈部肩骨残权 `>2%` 或双层颈筒残留 `>120` 顶点**；严禁把 `WARN` 当通过）。
+   - 若旧 `Body` 颈顶存在凹凸折口/锐折边（`>30°`），禁在其上硬挤出延展环，应直接替换为平滑封闭顶椭圆程序化颈柱并保留完整衣领边缘。
+   - 8 门禁通过后必跑 `node scripts/qa_neck_xray.mjs <final.vrm> <dir>`（输出 `xray_neck.png`、`neck_motion_qa.png`、`hands_cuff_qa.png`）与 `node scripts/capture_charakuru_stage.mjs <final.vrm> <dir> --verify-expressions`；全部肉眼核验干净后再同步工作台并通知用户。
+6. **视觉质检与文档卫生**：
+   - 8K 质检用 `prepare_visual_qa.py` 生成长边 `≤2048px` 总览图 + 1:1 局部特写，委派一次性只读子代理读图；新角色开启独立干净会话。
+   - 已弃用的旧版混合/覆盖脚本统一归档在 `scripts/legacy/`（勿与主干混用）。
 
-> 制作参考：`Lida-V/3DCharaMakeSkills-Lida` 与本地 `charakuru-custom-workflow`、`3d-jianmo` 工具链。
+> 制作参考：`Lida-V/3DCharaMakeSkills-Lida`、`charakuru-custom-workflow`、`3d-jianmo` 及 `vrm-c/vrm-specification`。

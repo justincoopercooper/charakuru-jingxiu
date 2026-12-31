@@ -94,11 +94,10 @@ JSON 示例（**无需手工预制 `.npy` 掩码**，脚本自动从正面正交
 - `toon_ink_thickness`（可选）：若 4K 下刘海细尖或眼角有黑锯齿，可同轮微调描边 `SOLIDIFY` 厚度。
 - `face_mask_npy`（可选）：仅在特殊局部需要手动指定多边形布尔数组时才传，平时留空走自动射线。
 
-### 自动正面 + 斜视 1:1 质检输出与硬门禁阻断（所有角色通用）
+### Pass 2 vs Pass 3 职责边界与止损规则（所有角色通用）
 - **前置 8K 强制拦截**：`pass2_face_reproject.py` 默认校验目标贴图 `min(tw, th) >= 8192`（防止误拿混元原生 4K 贴图回写导致眼部发糊），并默认开启 `auto_skin_color_match: true`（自动对齐脸颊肤色增益消除眼下白斑）、`ray_step_px: 1`、`fill_mask_holes_hops: 4`、`uv_seam_inpaint_px: 2`。
-- **`face_zones_1to1.png`**：自动按双瞳距离切出 4 行不缩放 1:1 局部板（`left_eye_brow` / `right_eye_brow` / `ears_hairline` / `nose_mouth`），每行 3 列：**`参考图 | 3D 4K 实渲 | 像素差异红热力图`**，最左侧竖条绿=达标、红=告警。
-- **`oblique_1to1_qa.png`**：自动将 3D 双瞳投影到 `±38°` 斜视相机，裁出不缩放 1:1 的左 38° + 右 38° 眼眉特写板，专抓正面隐藏但斜视暴露的虹膜竖纹、眼窝陡壁模糊与刘海背面串色。
-- **`pass2-report.json["gate_status"]` 硬门禁阻断**：若 `left_eye_brow` / `right_eye_brow` / `nose_mouth` 任一区域 `flagged: true`，脚本会输出 **`PASS2_GATE_FAILED`** 并以退出码 `2` 终止（`strict_gate: true` 默认开启），严禁无视红灯或跳过查看 `face_zones_1to1.png` 直接向用户呈交锁版。
+- **Pass 2 止损（最多 2 轮）**：Pass 2 负责将全脸肤色、脸颊、鼻唇对齐干净。若混元原模眼窝过陡、UV 碎岛严重或刘海极贴眉毛导致 Pass 2 投影后瞳孔仍有搅糊/破碎或眉发交界杂碎，**最多尝试 2 轮即止损**，直接转入 **Pass 3（`pass3_open_topology.py`）** 以“4K 无刘海纯净内脸 + 3D 刘海法线着色分离 + 独立 8K 极坐标眼球 `Globe.R/L` + `LashCollar`”从根源解决，最终中性眼/眉精致度以 **Pass 3 的 `0° / ±38° / 90°` 1:1 眼眉特写** 为准。
+- **`face_zones_1to1.png` & `oblique_1to1_qa.png`**：自动切出 4 行 1:1 局部板与 `±38°` 斜视眼眉特写板；`pass2-report.json["gate_status"]` 在 `strict_gate: true` 时若五官区告警会返回退出码 `2`（`PASS2_GATE_FAILED`），提醒排查或直接切入 Pass 3，严禁带糊眼/杂碎直接呈交用户。
 
 ## 三、自主闭环执行节奏（单次委托内自动完成，最多 3 轮）
 

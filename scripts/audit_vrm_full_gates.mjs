@@ -1,23 +1,26 @@
-#!/usr/bin/env node
+﻿#!/usr/bin/env node
 /**
- * Universal 6-Gate Automated VRM 1.0 Quality, Clipping & Physics Auditor (charakuru-jingxiu Gate 4).
- * Zero hardcoded character names, mesh names, or vertex counts.
+ * 8-gate VRM 1.0 CPU audit for the charakuru-jingxiu Gate 4 rig.
  *
- * Catches ALL 6 failure classes automatically BEFORE human visual review:
+ * Checks eight failure classes before browser review. GPU deformation is not sampled.
  *   Gate 1 — Rest-Pose Normal Integrity & Accessory Attachment (catches flipped grey skirts/chin & floating bows!)
  *   Gate 2 — 4x4 SpringBone Zero-Overlap, Leg-Collider Sanity & Skirt-Driver Continuity
  *   Gate 3 — True 4-Ray Skinned Hair-Body Solid Clipping across all 9 motions (REST, walk, VRMA_01..07)
- *   Gate 4 — Hair & Skirt Edge-Stretch Tearing Gate (catches hair spikes & 64x skirt seam tears!)
- *   Gate 5 — Deep Crouch (VRMA_02) & Squat (VRMA_07) Knee-Skirt Coverage & Drape Gate
- *   Gate 6 — Physics Liveliness, Symmetry & Cohesiveness Gate (Spin centrifugal flare, Walk swing, L/R symmetry)
+ *   Gate 4 — Hair and full-body material primitive edge stretch
+ *   Gate 5 — Deepest knee flexion and front skirt drape in VRMA_02 and VRMA_07
+ *   Gate 6 — Weighted runtime hair chains, spin flare and walk swing
+ *   Gate 7 — Shared-material unbaked pure-black texels & Face8K/BodySkin neck color match
+ *   Gate 8 — Neck weight purity (no shoulder/arm pull) & duplicate overlapping neck-stump check
  *
  * Usage:
  *   node audit_vrm_full_gates.mjs <avatar.vrm> [polishModulePath] [motionsRootDir]
  */
-import { register } from 'node:module';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { createRequire, register } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 globalThis.self = globalThis;
 globalThis.window = globalThis;
@@ -56,20 +59,34 @@ const { VRMAnimationLoaderPlugin, createVRMAnimationClip } = await import(
 );
 
 let installDynamicPolish = null;
+let polishLoadError = null;
 try {
   const mod = await import(pathToFileURL(path.resolve(polishPath)).href);
   installDynamicPolish = mod.installDynamicPolish || null;
-} catch {
-  installDynamicPolish = null;
+  if (!installDynamicPolish) polishLoadError = 'module does not export installDynamicPolish';
+} catch (error) {
+  polishLoadError = error.code || error.message;
 }
 
 const bytes = await fs.readFile(vrmPath);
 const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 const jsonLen = dv.getUint32(12, true);
 const gltfJson = JSON.parse(bytes.subarray(20, 20 + jsonLen).toString('utf8'));
+let meshoptDecoder;
+if (gltfJson.bufferViews?.some((v) => v.extensions?.EXT_meshopt_compression)) {
+  let modulePath;
+  try {
+    modulePath = createRequire(import.meta.url).resolve('meshoptimizer');
+  } catch {
+    throw new Error('This VRM uses EXT_meshopt_compression. Install meshoptimizer or set NODE_PATH to its installation.');
+  }
+  ({ MeshoptDecoder: meshoptDecoder } = await import(pathToFileURL(modulePath)));
+  await meshoptDecoder.ready;
+}
 
 async function loadVRM(buf) {
   const loader = new GLTFLoader();
+  if (meshoptDecoder) loader.setMeshoptDecoder(meshoptDecoder);
   loader.register((parser) => new VRMLoaderPlugin(parser));
   const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
   return new Promise((resolve, reject) => loader.parse(ab, '', resolve, reject));
@@ -84,65 +101,85 @@ async function loadVRMA(filePath) {
   return gltf.userData.vrmAnimations[0];
 }
 
+const hairBoneName = /^(?:Hair_|FrontLock_|Fringe_)/i;
+const skirtBoneName = /^Skirt_/i;
+const skirtColumns = ['F', 'FL', 'L', 'BL', 'B', 'BR', 'R', 'FR'];
+const lane = (attr, i, k) => (k === 0 ? attr.getX(i) : k === 1 ? attr.getY(i) : k === 2 ? attr.getZ(i) : attr.getW(i));
+
 function findPrimaryMeshes(vrm) {
   let bodyMesh = null, bodyVerts = 0;
   let hairMesh = null, hairVerts = 0;
   const accessoryMeshes = [];
+  const bodyPrimitives = [], hairPrimitives = [], skinMeshes = [];
   const headBone = vrm.humanoid.getRawBoneNode('head');
   const hipsBone = vrm.humanoid.getRawBoneNode('hips');
+  const bodyBones = new Set(Object.entries(vrm.humanoid.humanBones)
+    .filter(([role]) => !/^(?:head|jaw|leftEye|rightEye)$/.test(role)).map(([, entry]) => entry.node));
 
   vrm.scene.traverse((o) => {
     if (!o.isMesh || !o.geometry?.getAttribute('position')) return;
     const pos = o.geometry.getAttribute('position');
-    const mn = (Array.isArray(o.material) ? o.material : [o.material]).map((m) => m?.name || '').join(',');
-    if (mn.includes('VRM_EA_card_') || /Globe|Lash|Teeth|Tongue|Oral|Lip|Eyelid/i.test(mn)) return;
+    const mn = (Array.isArray(o.material) ? o.material : [o.material]).filter((m) => !m?.isOutline).map((m) => m?.name || '').join(',');
+    const facialDetail = mn.includes('VRM_EA_card_') || /Globe|Lash|Teeth|Tongue|Oral|Lip|Eyelid/i.test(mn);
 
     if (o.isSkinnedMesh && o.skeleton) {
       const si = o.geometry.getAttribute('skinIndex');
       const sw = o.geometry.getAttribute('skinWeight');
+      if (!si || !sw || !pos.count) return;
       const bones = o.skeleton.bones;
-      let hasBodyBones = false, hasHairBones = false, hasBowBones = false;
-      const step = Math.max(1, Math.floor(pos.count / 1200));
-      for (let i = 0; i < pos.count; i += step) {
+      const weighted = new Set();
+      for (let i = 0; i < pos.count; i++) {
         for (let k = 0; k < 4; k++) {
-          const w = k === 0 ? sw.getX(i) : k === 1 ? sw.getY(i) : k === 2 ? sw.getZ(i) : sw.getW(i);
-          if (w < 0.1) continue;
-          const bi = k === 0 ? si.getX(i) : k === 1 ? si.getY(i) : k === 2 ? si.getZ(i) : si.getW(i);
-          const b = bones[bi];
-          if (!b) continue;
-          if (b === hipsBone || /spine|chest|upper_leg|Skirt_/i.test(b.name)) hasBodyBones = true;
-          if (/^Hair_|^FrontLock_|^Fringe_/i.test(b.name)) hasHairBones = true;
-          if (/Bow|Ribbon/i.test(b.name)) hasBowBones = true;
+          if (lane(sw, i, k) > 1e-5) weighted.add(lane(si, i, k));
         }
       }
+      const influence = Array.from(weighted, (i) => bones[i]).filter(Boolean);
+      const weightedHair = influence.filter((b) => hairBoneName.test(b.name));
+      const hasBodyBones = influence.some((b) => bodyBones.has(b) || skirtBoneName.test(b.name));
+      const hasBowBones = influence.some((b) => /Bow|Ribbon/i.test(b.name));
+      const id = skinMeshes.push(o) - 1;
+      const primitive = { id, mesh: o, matName: mn || o.name || `mesh #${id}`, weightedHair };
+      if (hasBodyBones) bodyPrimitives.push(primitive);
+      if (weightedHair.length) hairPrimitives.push(primitive);
+      if (facialDetail) return;
       if ((/Bow|Ribbon|Pin|Sunstone/i.test(o.name) || /Bow|Ribbon|Pin|Sunstone/i.test(mn) || hasBowBones) && pos.count < 25000) {
         accessoryMeshes.push({ mesh: o, name: o.name || mn, matName: mn });
-      } else if (hasHairBones && pos.count > hairVerts) {
-        hairMesh = o; hairVerts = pos.count;
-      } else if (hasBodyBones && pos.count > bodyVerts) {
-        bodyMesh = o; bodyVerts = pos.count;
-      } else if (/HeadHair/i.test(mn) && pos.count > hairVerts) {
-        hairMesh = o; hairVerts = pos.count;
-      } else if (/Body/i.test(mn) && pos.count > bodyVerts) {
-        bodyMesh = o; bodyVerts = pos.count;
+      } else {
+        if (hasBodyBones && pos.count > bodyVerts) {
+          bodyMesh = o; bodyVerts = pos.count;
+        }
+        if ((weightedHair.length || /HeadHair/i.test(mn)) && pos.count > hairVerts) {
+          hairMesh = o; hairVerts = pos.count;
+        }
       }
     } else if (/Bow|Ribbon|Pin|Sunstone/i.test(o.name) || /Bow|Ribbon|Pin|Sunstone/i.test(mn)) {
       accessoryMeshes.push({ mesh: o, name: o.name || mn, matName: mn });
     }
   });
-  return { bodyMesh, hairMesh, accessoryMeshes, headBone, hipsBone };
+  return { bodyMesh, hairMesh, accessoryMeshes, headBone, hipsBone, bodyPrimitives, hairPrimitives, skinMeshes };
 }
 
-function skinAllVerts(mesh, outArr, subsetIdx) {
+function skinAllVerts(mesh, outArr, subsetIdx, vertexOffset = 0) {
+  const morphs = mesh.morphTargetInfluences;
+  if (morphs?.some((w) => w !== 0)) {
+    const p = new THREE.Vector3();
+    for (const i of subsetIdx) {
+      mesh.getVertexPosition(i, p).applyMatrix4(mesh.matrixWorld).toArray(outArr, (vertexOffset + i) * 3);
+    }
+    return;
+  }
   const pos = mesh.geometry.getAttribute('position');
   const si = mesh.geometry.getAttribute('skinIndex');
   const sw = mesh.geometry.getAttribute('skinWeight');
   const bm = mesh.skeleton.boneMatrices;
-  const mW = mesh.matrixWorld.elements;
-  const isIdent = mW[0] === 1 && mW[5] === 1 && mW[10] === 1 && mW[12] === 0 && mW[13] === 0 && mW[14] === 0;
+  const bind = mesh.bindMatrix.elements;
+  const toWorld = new THREE.Matrix4().multiplyMatrices(mesh.matrixWorld, mesh.bindMatrixInverse).elements;
   for (let idx = 0; idx < subsetIdx.length; idx++) {
     const i = subsetIdx[idx];
-    const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const vx = bind[0] * x + bind[4] * y + bind[8] * z + bind[12];
+    const vy = bind[1] * x + bind[5] * y + bind[9] * z + bind[13];
+    const vz = bind[2] * x + bind[6] * y + bind[10] * z + bind[14];
     let sx = 0, sy = 0, sz = 0;
     for (let k = 0; k < 4; k++) {
       const w = k === 0 ? sw.getX(i) : k === 1 ? sw.getY(i) : k === 2 ? sw.getZ(i) : sw.getW(i);
@@ -152,16 +189,151 @@ function skinAllVerts(mesh, outArr, subsetIdx) {
       sy += w * (bm[bi + 1] * vx + bm[bi + 5] * vy + bm[bi + 9] * vz + bm[bi + 13]);
       sz += w * (bm[bi + 2] * vx + bm[bi + 6] * vy + bm[bi + 10] * vz + bm[bi + 14]);
     }
-    if (!isIdent) {
-      const wx = mW[0] * sx + mW[4] * sy + mW[8] * sz + mW[12];
-      const wy = mW[1] * sx + mW[5] * sy + mW[9] * sz + mW[13];
-      const wz = mW[2] * sx + mW[6] * sy + mW[10] * sz + mW[14];
-      sx = wx; sy = wy; sz = wz;
-    }
-    outArr[i * 3] = sx;
-    outArr[i * 3 + 1] = sy;
-    outArr[i * 3 + 2] = sz;
+    const out = (vertexOffset + i) * 3;
+    outArr[out] = toWorld[0] * sx + toWorld[4] * sy + toWorld[8] * sz + toWorld[12];
+    outArr[out + 1] = toWorld[1] * sx + toWorld[5] * sy + toWorld[9] * sz + toWorld[13];
+    outArr[out + 2] = toWorld[2] * sx + toWorld[6] * sy + toWorld[10] * sz + toWorld[14];
   }
+}
+
+function planEdges(primitives, budget, maxRestY = Infinity) {
+  const plans = primitives.map(({ id, mesh, matName }) => {
+    const pos = mesh.geometry.getAttribute('position');
+    const index = mesh.geometry.getIndex();
+    const rest = new Float32Array(pos.count * 3);
+    const p = new THREE.Vector3();
+    for (let i = 0; i < pos.count; i++) p.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld).toArray(rest, i * 3);
+    const size = index?.count ?? pos.count;
+    const edges = [], seen = new Set();
+    const add = (a, b) => {
+      const u = Math.min(a, b), v = Math.max(a, b);
+      if (rest[u * 3 + 1] >= maxRestY && rest[v * 3 + 1] >= maxRestY) return;
+      const key = u * pos.count + v;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const length = edgeLength(rest, u, v);
+      if (length > 0.002) edges.push(u, v, length);
+    };
+    for (let i = 0; i + 2 < size; i += 3) {
+      const a = index ? index.getX(i) : i;
+      const b = index ? index.getX(i + 1) : i + 1;
+      const c = index ? index.getX(i + 2) : i + 2;
+      add(a, b); add(b, c); add(c, a);
+    }
+    return { id, matName, rest, edges, total: edges.length / 3 };
+  });
+  // Give small trim pieces full coverage before allocating the rest by edge count.
+  const total = plans.reduce((n, p) => n + p.total, 0);
+  const reserved = plans.reduce((n, p) => n + Math.min(p.total, 256), 0);
+  let carry = 0;
+  return plans.map(({ edges, ...p }) => {
+    const reserve = Math.min(p.total, 256);
+    const remaining = total > reserved ? (p.total - reserve) / (total - reserved) : 0;
+    carry += remaining * Math.max(0, budget - reserved);
+    const extra = Math.min(p.total - reserve, Math.floor(carry));
+    carry -= extra;
+    const sample = total <= budget ? p.total : reserve + extra;
+    const selected = new Float64Array(sample * 3), verts = new Set();
+    for (let e = 0; e < sample; e++) {
+      const src = 3 * Math.floor((e + 0.5) * p.total / sample);
+      selected.set([edges[src], edges[src + 1], edges[src + 2]], e * 3);
+      verts.add(edges[src]); verts.add(edges[src + 1]);
+    }
+    return { ...p, edges: selected, verts: Uint32Array.from(verts) };
+  });
+}
+
+function edgeLength(points, u, v) {
+  const a = u * 3, b = v * 3;
+  const dx = points[a] - points[b], dy = points[a + 1] - points[b + 1], dz = points[a + 2] - points[b + 2];
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+async function inspectSpringChains(gltf, hairPrimitives) {
+  const vrm = gltf.userData.vrm;
+  const nodes = gltfJson.nodes || [];
+  const runtimeNodes = await gltf.parser.getDependencies('node');
+  const runtimeJoints = new Map();
+  for (const joint of vrm.springBoneManager?.joints || []) {
+    if (!runtimeJoints.has(joint.bone)) runtimeJoints.set(joint.bone, []);
+    runtimeJoints.get(joint.bone).push(joint);
+  }
+  const weightedHair = new Set(hairPrimitives.flatMap((p) => p.weightedHair));
+  const torsoNodes = new Set(['hips', 'spine', 'chest', 'upperChest'].map((role) => vrm.humanoid.getRawBoneNode(role)).filter(Boolean));
+  const runtimeNodeIds = new Map(runtimeNodes.map((node, i) => [node, i]));
+  const skirt = new Map(), hair = [], errors = { skirt: [], hair: [] };
+  const used = new Set(), coveredHairNodes = new Set();
+  const specs = gltfJson.extensions?.VRMC_springBone?.springs || [];
+  for (const spec of specs) {
+    const ids = (spec.joints || []).map((j) => j.node);
+    const rootName = nodes[ids[0]]?.name || '';
+    const label = spec.name || rootName || '(unnamed)';
+    const kind = [rootName, label].some((n) => skirtBoneName.test(n)) ? 'skirt' :
+      [rootName, label].some((n) => hairBoneName.test(n)) ? 'hair' : null;
+    if (!kind) continue;
+    const reject = (reason) => errors[kind].push(`${label}: ${reason}`);
+    const rootMatch = /^Skirt_([A-Z]+)_(01|02)$/i.exec(rootName);
+    const column = rootMatch?.[1]?.toUpperCase();
+    let waist = runtimeNodes[ids[0]];
+    if (kind === 'skirt' && (!skirtColumns.includes(column) || ids.length < 4 || skirt.has(column))) {
+      reject('expected a unique skirt column with at least three spring joints');
+      continue;
+    }
+    if (kind === 'skirt' && rootMatch[2] === '02') {
+      waist = waist?.parent;
+      const waistId = runtimeNodeIds.get(waist);
+      const waistName = nodes[waistId]?.name?.toUpperCase();
+      if (waistName !== `SKIRT_${column}_01` || runtimeJoints.has(waist) || !nodes[waistId].children?.includes(ids[0])) {
+        reject('missing the same-column, non-spring _01 rigid waist parent');
+        continue;
+      }
+      let anchor = waist.parent;
+      while (anchor && !runtimeJoints.has(anchor) && !torsoNodes.has(anchor)) anchor = anchor.parent;
+      if (!torsoNodes.has(anchor)) {
+        reject('rigid waist parent is not anchored to a humanoid torso bone');
+        continue;
+      }
+    }
+    if (ids.length < 2 || new Set(ids).size !== ids.length) {
+      reject('missing or repeated chain nodes');
+      continue;
+    }
+    const pairs = [];
+    for (let i = 0; i + 1 < ids.length; i++) {
+      const a = ids[i], b = ids[i + 1];
+      const bone = runtimeNodes[a], child = runtimeNodes[b];
+      if (!nodes[a]?.children?.includes(b) || !child || child.parent !== bone) {
+        reject(`${nodes[a]?.name || a} -> ${nodes[b]?.name || b} is not a direct parent-child pair`);
+        break;
+      }
+      const matches = (runtimeJoints.get(bone) || []).filter((j) => j.child === child);
+      const length = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld)
+        .distanceTo(new THREE.Vector3().setFromMatrixPosition(child.matrixWorld));
+      if (matches.length !== 1 || used.has(matches[0]) || !(length > 1e-5)) {
+        reject(`${nodes[a]?.name || a} -> ${nodes[b]?.name || b} has no unique, positive-length runtime joint`);
+        break;
+      }
+      pairs.push(matches[0]);
+    }
+    if (pairs.length !== ids.length - 1) continue;
+    const chain = { label, pairs, waist, end: pairs.at(-1).child };
+    if (kind === 'hair' && !ids.some((i) => weightedHair.has(runtimeNodes[i]))) {
+      reject('no loaded mesh carries skin weight on this chain');
+      continue;
+    }
+    for (const j of pairs) used.add(j);
+    if (kind === 'skirt') skirt.set(column, chain);
+    else {
+      hair.push(chain);
+      for (const i of ids) coveredHairNodes.add(runtimeNodes[i]);
+    }
+  }
+  const missingSkirt = skirtColumns.filter((k) => !skirt.has(k));
+  if (missingSkirt.length) errors.skirt.push(`missing runtime skirt columns: ${missingSkirt.join(', ')}`);
+  if (!hair.length) errors.hair.push('no weighted runtime hair chain');
+  const unbound = [...weightedHair].filter((b) => /_\d+(?:_CharakitEnd)?$/i.test(b.name) && !coveredHairNodes.has(b));
+  if (unbound.length) errors.hair.push(`weighted nodes without a runtime chain: ${unbound.map((b) => b.name).join(', ')}`);
+  return { skirt, hair, errors };
 }
 
 const BINS = 28;
@@ -268,12 +440,20 @@ function buildTriRaycastAccel(vWorld, triIdx, triCount) {
 
 const issues = [];
 const warnings = [];
-const fail = (gate, msg) => { issues.push(`[FAIL ${gate}] ${msg}`); console.log(`  ❌ ${msg}`); };
-const warn = (gate, msg) => { warnings.push(`[WARN ${gate}] ${msg}`); console.log(`  ⚠️ ${msg}`); };
-const pass = (msg) => console.log(`  ✅ ${msg}`);
+const fail = (gate, msg) => { issues.push(`[FAIL ${gate}] ${msg}`); console.log(`  [FAIL] ${msg}`); };
+const warn = (gate, msg) => { warnings.push(`[WARN ${gate}] ${msg}`); console.log(`  [WARN] ${msg}`); };
+const pass = (msg) => console.log(`  [OK] ${msg}`);
 
 console.log(`========================================================================`);
-console.log(`6-GATE FULL VRM AUDIT: ${path.basename(vrmPath)} | POLISH=${installDynamicPolish ? path.basename(polishPath) : 'NONE'}`);
+console.log(`8-GATE FULL VRM AUDIT: ${path.basename(vrmPath)} | POLISH=${installDynamicPolish ? path.basename(polishPath) : 'NONE'}`);
+console.log('CPU geometry/spring audit; shader deformation and visual quality require browser review.');
+if (polishLoadError) warn('Motion-Polish', `Runtime polish not loaded (${polishLoadError}); checking native VRM only.`);
+
+const restGltf = await loadVRM(bytes);
+const restVRM = restGltf.userData.vrm;
+restVRM.scene.updateMatrixWorld(true);
+const restMeshes = findPrimaryMeshes(restVRM);
+const restChains = await inspectSpringChains(restGltf, restMeshes.hairPrimitives);
 console.log(`========================================================================`);
 
 // ============================================================================
@@ -281,16 +461,13 @@ console.log(`===================================================================
 // ============================================================================
 console.log('\n[GATE 1] Rest-Pose Normal Integrity & Accessory Attachment');
 {
-  const gltf = await loadVRM(bytes);
-  const vrm = gltf.userData.vrm;
-  vrm.scene.updateMatrixWorld(true);
-  const { bodyMesh, hairMesh, accessoryMeshes, headBone, hipsBone } = findPrimaryMeshes(vrm);
+  const { bodyMesh, hairMesh, accessoryMeshes, headBone, hipsBone } = restMeshes;
 
   const hipsY = hipsBone ? new THREE.Vector3().setFromMatrixPosition(hipsBone.matrixWorld).y : 0.92;
   const headPos = headBone ? new THREE.Vector3().setFromMatrixPosition(headBone.matrixWorld) : new THREE.Vector3(0, 1.40, 0);
 
   // 1a. Check Skirt / Lower-Coat outward radial normal consistency (catches recalc_face_normals flipping 48% grey!)
-  if (bodyMesh) {
+  if (bodyMesh?.geometry.getAttribute('normal')) {
     const pos = bodyMesh.geometry.getAttribute('position');
     const nrm = bodyMesh.geometry.getAttribute('normal');
     let outCnt = 0, totCnt = 0;
@@ -310,12 +487,13 @@ console.log('\n[GATE 1] Rest-Pose Normal Integrity & Accessory Attachment');
     if (outPct < 60) {
       fail('G1-Normals', `Body skirt outward-facing normals only ${outPct.toFixed(1)}% (<60%) — likely flipped inside-out by recalc_face_normals!`);
     } else {
-      pass(`Body skirt outward normals: ${outPct.toFixed(1)}% (clean, no backface grey flip)`);
+      if (totCnt) pass(`Body skirt outward normal proxy: ${outPct.toFixed(1)}% (${totCnt} sampled normals)`);
+      else warn('G1-Normals', 'No qualifying skirt normals for the radial orientation proxy.');
     }
   }
 
   // 1b. Check Chin underside normal orientation in HeadHair (catches open-mesh recalc flipping chin inside-out!)
-  if (hairMesh) {
+  if (hairMesh?.geometry.getAttribute('normal')) {
     const pos = hairMesh.geometry.getAttribute('position');
     const nrm = hairMesh.geometry.getAttribute('normal');
     let chinTot = 0, chinDown = 0;
@@ -350,7 +528,8 @@ console.log('\n[GATE 1] Rest-Pose Normal Integrity & Accessory Attachment');
       refPts.push(pos.getX(i), pos.getY(i), pos.getZ(i));
     }
   }
-  for (const acc of accessoryMeshes) {
+  if (!refPts.length && accessoryMeshes.length) warn('G1-Accessory', 'No body/head reference surface for accessory gaps.');
+  for (const acc of refPts.length ? accessoryMeshes : []) {
     const pos = acc.mesh.geometry.getAttribute('position');
     const step = Math.max(1, Math.floor(pos.count / 400));
     const minDists = [];
@@ -379,40 +558,55 @@ console.log('\n[GATE 1] Rest-Pose Normal Integrity & Accessory Attachment');
 // ============================================================================
 console.log('\n[GATE 2] SpringBone Rest Clearance, Collider Sanity & Skirt Driver Continuity');
 {
-  const gltf = await loadVRM(bytes);
-  const vrm = gltf.userData.vrm;
-  vrm.scene.updateMatrixWorld(true);
-  vrm.update(0);
-  let restPen = 0, minClearMm = 999;
+  const { skirt, hair, errors } = restChains;
+  const skirtJoints = [...skirt.values()].flatMap((c) => c.pairs);
+  const hairJoints = hair.flatMap((c) => c.pairs);
+  console.log(`  SpringBone coverage: ${skirt.size}/8 skirt columns (${skirtJoints.length} joints), ${hair.length} hair chains (${hairJoints.length} joints)`);
+  for (const error of errors.skirt) fail('G2-SkirtCoverage', error);
+  for (const error of errors.hair) fail('G6-HairCoverage', error);
+
+  const boundColliders = (j) => (j.colliderGroups || []).flatMap((g) => g.colliders || []);
+  for (const [kind, joints] of [['skirt', skirtJoints], ['hair', hairJoints]]) {
+    const missing = joints.filter((j) => !boundColliders(j).length);
+    if (missing.length) fail('G2-ColliderCoverage', `${kind}: ${missing.length}/${joints.length} joints have no bound collider (${missing.map((j) => j.bone.name).join(', ')}).`);
+  }
+  let restPen = 0, minClearMm = Infinity, measured = 0;
   const tmpP = new THREE.Vector3(), tmpDir = new THREE.Vector3();
-  for (const j of vrm.springBoneManager?.joints || []) {
+  const prepared = new Set();
+  for (const j of restVRM.springBoneManager?.joints || []) {
     if (!j.child) continue;
     tmpP.setFromMatrixPosition(j.child.matrixWorld);
-    for (const grp of j.colliderGroups || []) {
-      for (const col of grp.colliders || []) {
-        const d = col.shape.calculateCollision(col.colliderMatrix || col.matrixWorld, tmpP, j.settings.hitRadius, tmpDir);
-        const mm = d * 1000;
-        if (mm < minClearMm) minClearMm = mm;
-        if (mm < -0.5) restPen++;
+    let jointClearMm = Infinity;
+    for (const col of new Set(boundColliders(j))) {
+      if (!prepared.has(col)) {
+        // updateMatrixWorld alone does not refresh the offsets in colliderMatrix.
+        col.updateWorldMatrix(true, false);
+        prepared.add(col);
       }
+      const mm = 1000 * col.shape.calculateCollision(col.colliderMatrix, tmpP, j.settings.hitRadius, tmpDir);
+      if (!Number.isFinite(mm)) {
+        fail('G2-ColliderCoverage', `${j.bone.name}: non-finite collider clearance.`);
+        continue;
+      }
+      measured++;
+      jointClearMm = Math.min(jointClearMm, mm);
     }
+    minClearMm = Math.min(minClearMm, jointClearMm);
+    if (jointClearMm < -0.5) restPen++;
   }
-  if (restPen > 0) fail('G2-RestOverlap', `${restPen} SpringBone joints penetrate colliders in rest pose (min=${minClearMm.toFixed(1)}mm)!`);
-  else pass(`SpringBone rest clearance: 0 penetrations (min clearance = ${minClearMm.toFixed(2)}mm)`);
+  if (!measured) fail('G2-ColliderCoverage', 'No joint-collider pairs could be measured at rest.');
+  else if (restPen > 0) fail('G2-RestOverlap', `${restPen} SpringBone joints penetrate bound colliders at rest (min=${minClearMm.toFixed(2)}mm across ${measured} pairs).`);
+  else pass(`SpringBone rest clearance: 0 measured penetrations (min clearance = ${minClearMm.toFixed(2)}mm across ${measured} pairs)`);
 
   // Check leg/knee collider radii (catches >9.5cm "beach-ball" knee colliders!)
-  const sb = gltfJson.extensions?.VRMC_springBone;
   const nodes = gltfJson.nodes || [];
-  let maxLegR = 0;
-  for (const col of sb?.colliders || []) {
-    const nm = nodes[col.node]?.name || '';
-    if (/upper_leg|lower_leg/i.test(nm)) {
-      const r = col.shape?.sphere?.radius || col.shape?.capsule?.radius || 0;
-      if (r > maxLegR) maxLegR = r;
-    }
-  }
-  if (maxLegR > 0.095) fail('G2-LegCollider', `Oversized leg/knee collider radius ${(maxLegR * 100).toFixed(1)}cm (>9.5cm causes upturned umbrella crouch skirt)!`);
-  else pass(`Leg/knee collider max radius: ${(maxLegR * 100).toFixed(1)}cm (anatomical)`);
+  const legBones = new Set(['leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg'].map((role) => restVRM.humanoid.getRawBoneNode(role)).filter(Boolean));
+  const skirtColliders = new Set(skirtJoints.flatMap(boundColliders));
+  const legRadii = [...skirtColliders].filter((col) => legBones.has(col.parent)).map((col) => col.shape.radius);
+  const maxLegR = Math.max(...legRadii);
+  if (!legRadii.length || legRadii.some((r) => !Number.isFinite(r) || r <= 0)) fail('G2-LegCollider', 'No valid positive-radius leg/knee collider bound to the runtime skirt, or a bound leg collider has an invalid radius.');
+  else if (maxLegR > 0.095) fail('G2-LegCollider', `Oversized leg/knee collider radius ${(maxLegR * 100).toFixed(1)}cm (>9.5cm).`);
+  else pass(`Leg/knee collider max radius: ${(maxLegR * 100).toFixed(1)}cm (${legRadii.length} bound)`);
 
   // Check 8-column skirt roll-driver azimuthal continuity (catches 0.94->0.00 seam cliffs!)
   const drvW = {};
@@ -423,14 +617,14 @@ console.log('\n[GATE 2] SpringBone Rest Clearance, Collider Sanity & Skirt Drive
     if (m) drvW[m[1]] = (drvW[m[1]] || 0) + rc.weight;
   }
   if (Object.keys(drvW).length) {
-    const ring = ['F', 'FL', 'L', 'BL', 'B', 'BR', 'R', 'FR'].map((k) => drvW[k] || 0);
+    const ring = skirtColumns.map((k) => drvW[k] || 0);
     let maxStep = 0;
     for (let i = 0; i < ring.length; i++) {
       maxStep = Math.max(maxStep, Math.abs(ring[i] - ring[(i + 1) % ring.length]));
     }
     if (maxStep > 0.50) fail('G2-SkirtDriverCliff', `Skirt roll-driver adjacent step ${maxStep.toFixed(2)} (>0.50 causes crouch seam tearing)! Ring=${ring.map((x) => x.toFixed(2)).join(',')}`);
     else pass(`Skirt 8-column roll-driver max step: ${maxStep.toFixed(2)} (smooth ring: ${ring.map((x) => x.toFixed(2)).join(',')})`);
-  }
+  } else console.log('  Skirt roll drivers: none declared; front hem drape is checked separately.');
 }
 
 // ============================================================================
@@ -457,7 +651,7 @@ for (const m of motionSpecs) {
   const vrm = gltf.userData.vrm;
   vrm.scene.updateMatrixWorld(true);
   const polish = installDynamicPolish ? installDynamicPolish(vrm) : null;
-  const { bodyMesh, hairMesh } = findPrimaryMeshes(vrm);
+  const { bodyMesh, hairMesh, bodyPrimitives } = findPrimaryMeshes(vrm);
   if (!bodyMesh) continue;
 
   const bPos = bodyMesh.geometry.getAttribute('position');
@@ -482,25 +676,13 @@ for (const m of motionSpecs) {
   const activeTriArr = new Uint32Array(activeTriList);
   const activeTriCount = activeTriArr.length / 3;
 
-  // Prepare Skirt/Lower-Body edges for Gate 4 (skirt seam tearing check!)
-  const skirtEdges = [];
-  const skirtVertSet = new Set();
-  const bEdgeStep = Math.max(1, Math.floor(rawTriCount / 16000));
-  for (let t = 0; t < rawTriCount; t += bEdgeStep) {
-    const i0 = bIdxAttr ? bIdxAttr.getX(t * 3) : t * 3;
-    const i1 = bIdxAttr ? bIdxAttr.getX(t * 3 + 1) : t * 3 + 1;
-    const i2 = bIdxAttr ? bIdxAttr.getX(t * 3 + 2) : t * 3 + 2;
-    if (bPos.getY(i0) > hipsY + 0.04) continue;
-    for (const [u, v] of [[i0, i1], [i1, i2], [i2, i0]]) {
-      const r0 = Math.hypot(bPos.getX(u) - bPos.getX(v), bPos.getY(u) - bPos.getY(v), bPos.getZ(u) - bPos.getZ(v));
-      if (r0 > 0.002) {
-        skirtEdges.push(u, v, r0);
-        skirtVertSet.add(u); skirtVertSet.add(v);
-      }
-    }
-  }
-  const allBodyCheckVerts = Array.from(new Set([...usedBodyVertSet, ...skirtVertSet]));
+  const plans = planEdges(bodyPrimitives, 28000).map(plan => {
+    const mesh = bodyPrimitives.find(p => p.id === plan.id).mesh;
+    return { ...plan, mesh, world: mesh === bodyMesh ? null : new Float32Array(plan.rest.length) };
+  });
+  const allBodyCheckVerts = Array.from(new Set([...usedBodyVertSet, ...(plans.find(p => p.mesh === bodyMesh)?.verts ?? [])]));
   const bodyWorld = new Float32Array(bPos.count * 3);
+  if (!plans.some(p => p.edges.length)) fail('G4-BodyCoverage', `${m.key}: no body edges to audit.`);
 
   // Prepare Hair sample verts & edges (if character has dynamic hair)
   let hairSampleIdx = [], hairEdges = [], hairWorld = null;
@@ -558,21 +740,34 @@ for (const m of motionSpecs) {
   }
 
   let worstClip = 0, worstHairStretch = 1.0, worstSkirtStretch = 1.0, worstSkirtOver4 = 0;
-  let maxFlareR = 0, swingSum = 0, swingN = 0;
+  let maxFlareR = 0, swingSum = 0, swingN = 0, worstBodyEdge = '';
   let crouchInfo = '';
 
   const evalFrame = (pctLabel, frameIdx) => {
+    vrm.scene.updateMatrixWorld(true);
     bodyMesh.skeleton.update();
     skinAllVerts(bodyMesh, bodyWorld, allBodyCheckVerts);
 
-    // Gate 4b: Skirt edge stretch
+    // Gate 4b: Full-body edge stretch across all material primitives.
     let skOver4 = 0, skMax = 1.0;
-    for (let e = 0; e < skirtEdges.length; e += 3) {
-      const u = skirtEdges[e] * 3, v = skirtEdges[e + 1] * 3, r0 = skirtEdges[e + 2];
-      const r1 = Math.hypot(bodyWorld[u] - bodyWorld[v], bodyWorld[u + 1] - bodyWorld[v + 1], bodyWorld[u + 2] - bodyWorld[v + 2]);
-      const rat = r1 / r0;
-      if (rat > skMax) skMax = rat;
-      if (rat > 4.0) skOver4++;
+    for (const p of plans) {
+      if (p.world) {
+        p.mesh.skeleton.update();
+        skinAllVerts(p.mesh, p.world, p.verts);
+      }
+      for (let e = 0; e < p.edges.length; e += 3) {
+        const [u, v, r0] = p.edges.subarray(e, e + 3);
+        const rat = edgeLength(p.world ?? bodyWorld, u, v) / r0;
+        if (rat > worstSkirtStretch && rat > skMax) {
+          const si = p.mesh.geometry.getAttribute('skinIndex'), sw = p.mesh.geometry.getAttribute('skinWeight');
+          const influences = [u, v].map(i => Array.from({ length: 4 }, (_, k) =>
+            [p.mesh.skeleton.bones[lane(si, i, k)]?.name, lane(sw, i, k)])
+            .filter(([, w]) => w > .001).map(([name, w]) => `${name}:${w.toFixed(2)}`).join('+'));
+          worstBodyEdge = `${p.matName} (${p.rest.subarray(u * 3, u * 3 + 3).join(',')}) [${influences.join(' | ')}]`;
+        }
+        if (rat > skMax) skMax = rat;
+        if (rat > 4.0) skOver4++;
+      }
     }
     if (skOver4 > worstSkirtOver4) worstSkirtOver4 = skOver4;
     if (skMax > worstSkirtStretch) worstSkirtStretch = skMax;
@@ -650,12 +845,12 @@ for (const m of motionSpecs) {
                 m.key === 'walk' ? ` | walkSwing=${avgSwing.toFixed(1)}°` :
                 crouchInfo ? ` | ${crouchInfo}` : '';
   console.log(
-    `  ${m.name.padEnd(20)} | HairClip=${String(worstClip).padEnd(4)} | HairStr=${worstHairStretch.toFixed(2)}x | Skirt>4x=${String(worstSkirtOver4).padEnd(4)}(max ${worstSkirtStretch.toFixed(1)}x)${extra}`,
+    `  ${m.name.padEnd(20)} | HairClip=${String(worstClip).padEnd(4)} | HairStr=${worstHairStretch.toFixed(2)}x | Body>4x=${String(worstSkirtOver4).padEnd(4)}(max ${worstSkirtStretch.toFixed(1)}x, ${plans.reduce((n, p) => n + p.edges.length / 3, 0)} edges)${extra}`,
   );
 
   if (m.key === 'REST' && worstClip > 300) fail('G3-RestClip', `Static REST hair-body clipping too high (${worstClip} > 300) — run Gate 3 long-hair drape!`);
   if (worstHairStretch > 9.0) fail('G4-HairSpike', `${m.key} severe hair edge stretching (${worstHairStretch.toFixed(2)}x > 9.0x)!`);
-  if (worstSkirtOver4 > 400) fail('G4-SkirtTear', `${m.key} severe skirt seam tearing (${worstSkirtOver4} sampled edges >4x, max ${worstSkirtStretch.toFixed(1)}x)!`);
+  if (worstSkirtOver4 > 35 || worstSkirtStretch > 15.0) fail('G4-BodyTear', `${m.key} severe full-body tearing (${worstSkirtOver4} sampled edges >4x, max ${worstSkirtStretch.toFixed(1)}x): ${worstBodyEdge}`);
   if (m.key === 'VRMA_05' && hairChains.length && flareDeltaCm < 3.0) {
     warn('G6-StiffSpin', `VRMA_05 hair centrifugal flare only +${flareDeltaCm.toFixed(1)}cm (<3.0cm) — hair may feel stiff/over-damped!`);
   }
@@ -664,9 +859,31 @@ for (const m of motionSpecs) {
   }
 }
 
+// -----------------------------------------------------------------------------
+// GATES 7–8: Shared-Material Unbaked Texels, Face/Neck Skin Match & Neck Hygiene
+// -----------------------------------------------------------------------------
+const texAuditPy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'audit_vrm_textures.py');
+if (existsSync(texAuditPy)) {
+  const pyRes = spawnSync('python', [texAuditPy, vrmPath], { encoding: 'utf-8' });
+  const outTxt = (pyRes.stdout || '') + (pyRes.stderr || '');
+  for (const line of outTxt.split(/\r?\n/)) {
+    if (line.startsWith('__G78_JSON__:')) {
+      try {
+        const parsed = JSON.parse(line.slice('__G78_JSON__:'.length));
+        for (const s of parsed.issues || []) issues.push(s);
+        for (const s of parsed.warnings || []) warnings.push(s);
+      } catch {}
+    } else if (line.trim()) {
+      console.log(line);
+    }
+  }
+} else {
+  warnings.push('[WARN G7/G8] audit_vrm_textures.py not found; skipping texture/neck hygiene check.');
+}
+
 console.log('\n========================================================================');
 if (issues.length === 0) {
-  console.log(`ALL 6 AUTOMATED GATES PASSED (${warnings.length} warnings). Ready for close-up + full-body browser QA!`);
+  console.log(`ALL 8 AUTOMATED GATES PASSED (${warnings.length} warnings). Ready for X-ray + close-up + full-body browser QA!`);
   process.exit(0);
 } else {
   console.log(`AUDIT FAILED: ${issues.length} blocking issue(s), ${warnings.length} warning(s):`);

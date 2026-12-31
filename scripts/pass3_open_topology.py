@@ -233,8 +233,10 @@ def compose_spotless_inner_face(
     mouth_blend_y_px: int,
     x_mid_px: int,
     mouth_half_w_px: int,
+    target_skin_rgb: np.ndarray | None = None,
+    mouth_y_px: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Zero-threshold spotless inner face: gain-matched bang-free upper face + tight nose/mouth native 8K blend + lash rim bleed."""
+    """Zero-threshold spotless inner face: gain-matched bang-free face matched to actual 3D mesh skin + lash rim bleed."""
     import cv2
     from scipy.ndimage import distance_transform_edt
 
@@ -245,20 +247,86 @@ def compose_spotless_inner_face(
     cheek = (slice(int(h_s * 0.52), int(h_s * 0.66)), slice(int(w_s * 0.26), int(w_s * 0.42)))
     ref_c = np.median(ref_f[cheek].reshape(-1, 3), axis=0)
     nb_c = np.median(nb_f[cheek].reshape(-1, 3), axis=0)
-    gain = ref_c / np.maximum(1.0, nb_c)
-    nb_matched = np.clip(nb_f * gain[None, None, :], 0.0, 255.0)
+    dst_c = target_skin_rgb.astype(np.float32) if target_skin_rgb is not None else ref_c
+    nb_matched = np.clip(nb_f * (dst_c / np.maximum(1.0, nb_c))[None, None, :], 0.0, 255.0)
+    ref_matched = np.clip(ref_f * (dst_c / np.maximum(1.0, ref_c))[None, None, :], 0.0, 255.0)
 
-    yy, xx = np.indices((h_s, w_s), dtype=np.float32)
-    w_lower = np.clip((yy - float(mouth_blend_y_px)) / 110.0, 0.0, 1.0)
-    safe_half_w = min(float(mouth_half_w_px), w_s * 0.082)
-    in_center = np.clip(1.0 - np.maximum(0.0, np.abs(xx - float(x_mid_px)) - safe_half_w) / 110.0, 0.0, 1.0)
-    w_ref = (w_lower * in_center)[..., None]
-    out = np.clip(ref_f * w_ref + nb_matched * (1.0 - w_ref) + 0.5, 0, 255).astype(np.uint8)
-
-    eye_open = np.zeros((h_s, w_s), np.uint8)
+    # LOSSLESS OFFICIAL 8K VISIBLE-FACE PRESERVATION (100% character-agnostic):
+    # Only use the AI bang-free face (`nb_matched`) where bangs actually occluded the forehead/upper brow!
+    # Everywhere else (visible eyes, lower lashes, nose, cheeks, mouth, chin, blush) keep 100% official `ref_matched`
+    # so AI bang-removal NEVER erases the nose, hallucinates double-eyebrows, shifts the mouth, or dulls skin!
+    yy_s, xx_s = np.indices((h_s, w_s), dtype=np.float32)
+    ipd_s = float(mouth_half_w_px) / 0.17
+    my_ref = float(mouth_y_px) if mouth_y_px is not None else (float(mouth_blend_y_px) + float(mouth_half_w_px) * 2.8)
+    # Eye line sits ~0.22*ipd above mouth_blend_y_px
+    eye_y_s = float(mouth_blend_y_px) - 0.22 * ipd_s
+    diff_nb = np.linalg.norm(ref_matched - nb_matched, axis=2)
+    # Bang occlusion only exists in the upper face (forehead + upper brow zone, above eye center + 0.06*ipd)
+    # where the original 8K ref had hair strands/shadows that differ strongly from bang-free skin
+    in_bang_zone = (yy_s < eye_y_s + 0.06 * ipd_s) & (diff_nb > 18.0)
+    # Never overwrite the eye openings themselves with bang-free pixels
+    eye_open_pre = np.zeros((h_s, w_s), np.uint8)
     for poly in almond_polys_ss:
-        cv2.fillPoly(eye_open, [poly.astype(np.int32)], 255)
+        cv2.fillPoly(eye_open_pre, [poly.astype(np.int32)], 255)
+    eye_protect = cv2.dilate(eye_open_pre, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
+    bang_occ = in_bang_zone & (~eye_protect)
+    bang_occ_dil = cv2.dilate(bang_occ.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    bang_alpha = cv2.GaussianBlur(bang_occ_dil.astype(np.float32) / 255.0, (0, 0), 4.0)
+    bang_alpha = np.clip(bang_alpha * 1.25, 0.0, 1.0)
+    # Strictly zero bang_alpha below eye_y_s + 0.14*ipd so nose, cheeks, and mouth are 100% pure official 8K ref!
+    below_eyes = np.clip((yy_s - (eye_y_s + 0.06 * ipd_s)) / max(8.0, 0.10 * ipd_s), 0.0, 1.0)
+    bang_alpha = bang_alpha * (1.0 - below_eyes)
+    out_f = ref_matched * (1.0 - bang_alpha[..., None]) + nb_matched * bang_alpha[..., None]
+
+    eye_open = eye_open_pre
     eye_open_b = cv2.dilate(eye_open, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+
+    # Universal sanitization 1: Remove any 2D-drawn black jawline / neck outline strictly OUTSIDE the face interior
+    # AND cleanly trim any painted 2D mouth-corner ink tails beyond the 3D lip-cut width (|x - x_mid| > 0.155*ipd)
+    # so open mouths (aa/ee/happy_closed) NEVER leave stray dark "whisker ticks" outside the 3D lip corners!
+    lum_f = 0.299 * out_f[..., 0] + 0.587 * out_f[..., 1] + 0.114 * out_f[..., 2]
+    skin_lum = float(0.299 * dst_c[0] + 0.587 * dst_c[1] + 0.114 * dst_c[2])
+    mouth_safe_y = my_ref + 0.15 * ipd_s
+    nose_protect = (
+        (np.abs(xx_s - float(x_mid_px)) < 0.14 * ipd_s)
+        & (yy_s > eye_y_s + 0.05 * ipd_s)
+        & (yy_s <= my_ref - 0.12 * ipd_s)
+    )
+    mouth_core_protect = (
+        (np.abs(xx_s - float(x_mid_px)) < 0.120 * ipd_s)
+        & (yy_s > my_ref - 0.12 * ipd_s)
+        & (yy_s <= mouth_safe_y)
+    )
+    mouth_tail_zone = (
+        (np.abs(xx_s - float(x_mid_px)) >= 0.120 * ipd_s)
+        & (np.abs(xx_s - float(x_mid_px)) <= 0.34 * ipd_s)
+        & (yy_s > my_ref - 0.09 * ipd_s)
+        & (yy_s <= my_ref + 0.09 * ipd_s)
+    )
+    outer_jaw_zone = (yy_s > mouth_safe_y) | (
+        (yy_s > float(mouth_blend_y_px) + 0.18 * ipd_s)
+        & (np.abs(xx_s - float(x_mid_px)) > 0.45 * ipd_s)
+        & (~nose_protect)
+        & (~mouth_core_protect)
+    )
+    baked_jaw_ink = (outer_jaw_zone | mouth_tail_zone) & (~eye_open_b) & (lum_f < skin_lum - 24.0)
+    if np.any(baked_jaw_ink):
+        ink_m = cv2.dilate(baked_jaw_ink.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+        out_u8 = np.clip(out_f + 0.5, 0, 255).astype(np.uint8)
+        out_f = cv2.inpaint(out_u8, ink_m, 10, cv2.INPAINT_TELEA).astype(np.float32)
+
+    # Universal sanitization 2: Remove pale/white bang-removal halos anywhere in the upper forehead/brow zone
+    # (tighter +6.0 threshold eliminates whitish fringe halos along bangs & eyebrows without touching sclera!)
+    eye_guard = cv2.dilate(eye_open, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29))) > 0
+    lum_f2 = 0.299 * out_f[..., 0] + 0.587 * out_f[..., 1] + 0.114 * out_f[..., 2]
+    upper_face_zone = (yy_s < eye_y_s + 0.12 * ipd_s) | (bang_alpha > 0.08)
+    pale_blotch = upper_face_zone & (~eye_guard) & ((out_f[..., 2] > float(dst_c[2]) + 7.0) | (lum_f2 > skin_lum + 6.0))
+    if np.any(pale_blotch):
+        pale_w = cv2.GaussianBlur(pale_blotch.astype(np.float32), (0, 0), 4.0)[..., None]
+        pale_w = np.clip(pale_w * 1.8, 0.0, 1.0)
+        out_f = out_f * (1.0 - pale_w) + dst_c[None, None, :] * pale_w
+
+    out = np.clip(out_f + 0.5, 0, 255).astype(np.uint8)
     rim_bleed = eye_open_b & (~(cv2.erode(eye_open_b.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))) > 0))
     _, near_lid = distance_transform_edt(eye_open_b, return_indices=True)
     out[rim_bleed] = out[tuple(near_lid)][rim_bleed]
@@ -326,40 +394,83 @@ def classify_face_vs_hair_by_diff_and_depth(
     from scipy.sparse.csgraph import connected_components
 
     h_s, w_s = face_8k.shape[:2]
-    skin_patch = face_8k[int(h_s * 0.54):int(h_s * 0.66), int(w_s * 0.26):int(w_s * 0.42)].reshape(-1, 3).astype(np.float32)
+    cheek_sl = (slice(int(h_s * 0.54), int(h_s * 0.66)), slice(int(w_s * 0.26), int(w_s * 0.42)))
+    skin_patch = face_8k[cheek_sl].reshape(-1, 3).astype(np.float32)
     skin_rgb = np.median(skin_patch, axis=0)
+    nb_cheek = np.median(nobangs_aligned[cheek_sl].reshape(-1, 3).astype(np.float32), axis=0)
+    nb_gain = skin_rgb / np.maximum(1.0, nb_cheek)
+    nb_gain_img = np.clip(nobangs_aligned.astype(np.float32) * nb_gain[None, None, :], 0.0, 255.0)
+    diff_bang_img = np.linalg.norm(face_8k.astype(np.float32) - nb_gain_img, axis=2)
 
     acc = np.zeros(len(keep), bool) if accessory_mask is None else accessory_mask
     cx, cy, cz = tri_xy[:, 0], tri_xy[:, 1], tri_z
     ny = tri_nrm[:, 1]
 
+    # Sample bang-difference map at each triangle centroid (100% color-agnostic for blonde/white/pink/black bangs!)
+    # Require the face_8k pixel itself to be hair-like (far from skin, near hair_base_rgb) so forehead shadows / brow lines are NEVER marked as hair!
+    sx_t = np.clip(((cx - x0) * ss).astype(np.int32), 0, w_s - 1)
+    sy_t = np.clip(((cy - y0) * ss).astype(np.int32), 0, h_s - 1)
+    in_crop_t = ((cx >= x0) & (cx < x0 + w_s / ss) & (cy >= y0) & (cy < y0 + h_s / ss))
+    f8_tri = face_8k[sy_t, sx_t].astype(np.float32)
+    tri_bang_diff = np.where(in_crop_t, diff_bang_img[sy_t, sx_t], 0.0)
+    f8_d_skin = np.linalg.norm(f8_tri - skin_rgb[None, :], axis=1)
+    f8_d_hair = np.linalg.norm(f8_tri - hair_base_rgb[None, :], axis=1)
+    is_bang_by_diff = (
+        in_crop_t & (tri_bang_diff > 34.0) & (f8_d_skin > 32.0) & (f8_d_hair < 88.0)
+        & (cy < eye_y - ipd_px * 0.08) & (np.abs(cx - x_mid) < ipd_px * 1.05)
+    )
+
     d_skin = np.linalg.norm(tri_rgb - skin_rgb[None, :], axis=1)
     d_hair = np.linalg.norm(tri_rgb - hair_base_rgb[None, :], axis=1)
     is_white_glare = (tri_rgb.min(axis=1) > 236.0) & (ny < -0.25) & (np.abs(cx - x_mid) < ipd_px * 0.92) & (cy > eye_y)
-    is_hair_col = (d_hair + 8.0 < d_skin) & (d_hair < 95.0) & (~is_white_glare)
+    is_hair_col = (((d_hair + 6.0 < d_skin) & (d_hair < 82.0) & (d_skin > 32.0)) | is_bang_by_diff) & (~is_white_glare)
+
     # CRITICAL (universal for matching hair+brow colors like black/blonde/silver!):
     # Real 3D hair bangs/side-locks ALWAYS connect on the mesh to the top hair cap or outer side-hair;
-    # an isolated eyebrow ridge matching hair color does NOT — reject any small/disconnected hair-colored brow ridge!
+    # compute mesh-connected components of hair triangles and ONLY un-mark disconnected eyebrow ridges!
     hair_cap_anchor = (cy < eye_y - ipd_px * 0.46) | (np.abs(cx - x_mid) > ipd_px * 0.89)
-    in_brow_only = (
-        (cy > eye_y - ipd_px * 0.45) & (cy < eye_y - ipd_px * 0.14)
-        & (np.abs(cx - x_mid) > ipd_px * 0.18) & (np.abs(cx - x_mid) < ipd_px * 0.86)
+    f0_h, f1_h = pairs[:, 0] // 3, pairs[:, 1] // 3
+    h_pair = is_hair_col[f0_h] & is_hair_col[f1_h]
+    adj_h = coo_matrix(
+        (np.ones(h_pair.sum() * 2),
+         (np.r_[f0_h[h_pair], f1_h[h_pair]], np.r_[f1_h[h_pair], f0_h[h_pair]])),
+        shape=(len(keep), len(keep))
     )
-    # Any hair-colored triangle inside brow band whose local depth does NOT protrude > 6mm ahead of nearby forehead is a brow ridge, not a bang!
+    _, comp_h = connected_components(adj_h, directed=False)
+    anchored_hair_comps = np.unique(comp_h[is_hair_col & hair_cap_anchor])
+    connected_to_hair_cap = is_hair_col & np.isin(comp_h, anchored_hair_comps)
+
+    in_brow_only = (
+        (cy > eye_y - ipd_px * 0.48) & (cy < eye_y - ipd_px * 0.06)
+        & (np.abs(cx - x_mid) < ipd_px * 0.86)
+    )
     z_fh_med = float(np.median(cz[keep & (~is_hair_col) & (np.abs(cx - x_mid) < ipd_px * 0.65) & (np.abs(cy - (eye_y - ipd_px * 0.25)) < ipd_px * 0.12)])) if np.any(keep) else 200.0
-    # Exclude narrow horizontal brow-tube triangles (height < 0.04*ipd) from hair mask unless clearly protruding bang (> z_fh_med + 4)
-    is_brow_tube = in_brow_only & is_hair_col & (~hair_cap_anchor) & (cz < z_fh_med + 5.0)
-    is_hair_col &= ~is_brow_tube
+    # Any forehead/brow/cheek-edge triangle whose 8K reference pixel is unequivocally bare skin or dark brow/lash ink (NOT bangs!)
+    # must stay skin — regardless of forehead cylindrical curvature (cz) or Hunyuan baked brow-shadow/glare in tri_rgb!
+    f8_lum = 0.299 * f8_tri[:, 0] + 0.587 * f8_tri[:, 1] + 0.114 * f8_tri[:, 2]
+    in_face_skin_zone = (
+        (cy > eye_y - ipd_px * 0.50) & (cy < nose_y + ipd_px * 0.72)
+        & (np.abs(cx - x_mid) < ipd_px * 0.92)
+    )
+    is_ref_bare_skin_or_brow = (
+        in_face_skin_zone & in_crop_t & (~is_bang_by_diff)
+        & (
+            ((f8_d_skin < 34.0) & (f8_d_hair > f8_d_skin + 8.0))
+            | (in_brow_only & (f8_lum < 155.0) & (f8_d_hair > 40.0))
+        )
+    )
+    is_brow_tube = in_brow_only & is_hair_col & (~connected_to_hair_cap) & (~is_bang_by_diff) & (cz < z_fh_med + 5.0)
+    is_hair_col &= ~(is_brow_tube | is_ref_bare_skin_or_brow)
 
     in_face_box = (
         keep & (~acc) & (~is_hair_col)
         & (np.abs(cx - x_mid) < ipd_px * 0.94)
-        & (cy > eye_y - ipd_px * 0.55) & (cy < nose_y + ipd_px * 0.55)
+        & (cy > eye_y - ipd_px * 0.55) & (cy < nose_y + ipd_px * 0.92)
         & (cz > np.percentile(cz[keep], 45))
     )
     in_brow_band = (
-        (cy > eye_y - ipd_px * 0.48) & (cy < eye_y - ipd_px * 0.13)
-        & (np.abs(cx - x_mid) > ipd_px * 0.18) & (np.abs(cx - x_mid) < ipd_px * 0.88)
+        (cy > eye_y - ipd_px * 0.48) & (cy < eye_y - ipd_px * 0.06)
+        & (np.abs(cx - x_mid) < ipd_px * 0.88)
     )
     in_face_box &= ((ny < -0.10) | in_brow_band)
 
@@ -470,11 +581,13 @@ def auto_detect_mouth_box(face_8k: np.ndarray, x0: int, y0: int, ss: int, x_mid:
     dark &= lum < 175.0
     ys, xs = np.where(dark)
     if len(xs) >= 12:
-        mx = x0 + (sx0 + float(np.median(xs))) / ss
+        mx_raw = x0 + (sx0 + float(np.median(xs))) / ss
+        # Keep mouth horizontally centered near facial midline x_mid (prevents off-center pinhole on asymmetric shadows)
+        mx = float(np.clip(0.65 * x_mid + 0.35 * mx_raw, x_mid - 0.025 * ipd, x_mid + 0.025 * ipd))
         my = y0 + (sy0 + float(np.median(ys))) / ss
-        hw = max(0.065 * ipd, min(0.11 * ipd, 0.5 * (float(np.percentile(xs, 97) - np.percentile(xs, 3))) / ss + 10.0))
+        hw = max(0.080 * ipd, min(0.115 * ipd, 0.5 * (float(np.percentile(xs, 97) - np.percentile(xs, 3))) / ss + 10.0))
         return mx, my, hw
-    return x_mid, eye_y + 0.67 * ipd, 0.088 * ipd
+    return x_mid, eye_y + 0.67 * ipd, 0.090 * ipd
 
 
 def auto_extract_almond_lids(nb_img: np.ndarray, x0: int, y0: int, ss: int, pupil_xy: np.ndarray, ipd: float, rim_pts: np.ndarray):
@@ -499,12 +612,13 @@ def auto_extract_almond_lids(nb_img: np.ndarray, x0: int, y0: int, ss: int, pupi
     dp = np.hypot(mx - pupil_xy[0], my - pupil_xy[1])
 
     lum = 0.299 * sub[..., 0] + 0.587 * sub[..., 1] + 0.114 * sub[..., 2]
+    chroma = sub.max(axis=2) - sub.min(axis=2)
     d_skin = np.linalg.norm(sub - skin_rgb[None, None, :], axis=2)
-    # Color-agnostic eye interior: differs from skin AND is NOT dark upper/lower eyelash ink!
-    # Works for purple, blue, green, gold, red, brown, or black irises (core around pupil always included).
-    is_dark_lash = (lum < 95.0) & (dp > 0.048 * ipd) & ((my < pupil_xy[1] + 0.06 * ipd) | (dp > 0.165 * ipd))
+    # Color-agnostic eye interior: differs from skin AND is NOT dark neutral eyelash ink!
+    # Exclude saturated dark upper irises (chroma >= 42) from lash mask so large dark-teal/blue/purple irises are never clipped!
+    is_dark_lash = (lum < 88.0) & (chroma < 42.0) & (dp > 0.105 * ipd) & ((my < pupil_xy[1] - 0.055 * ipd) | (dp > 0.205 * ipd))
     is_sclera = (sub.min(axis=2) >= 165.0) & (d_skin > 16.0) & (dp < 0.30 * ipd)
-    is_iris = (dp < 0.165 * ipd) & (~is_dark_lash) & ((d_skin > 22.0) | (dp < 0.135 * ipd))
+    is_iris = (dp < 0.205 * ipd) & (~is_dark_lash) & ((d_skin > 22.0) | (dp < 0.145 * ipd))
     raw = ((is_sclera | is_iris) & (~is_dark_lash)).astype(np.uint8) * 255
     closed = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (39, 27)))
     closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
@@ -616,7 +730,7 @@ def auto_extract_windows(P: np.ndarray, F: np.ndarray, CO: np.ndarray, model_eye
     specs = [
         ('Eye.R', e0, 0.305 * ipd, 0.225 * ipd),
         ('Eye.L', e1, 0.305 * ipd, 0.225 * ipd),
-        ('Mouth', np.array([mx, my]), max(mhw * 1.32, 0.11 * ipd), 0.038 * ipd),
+        ('Mouth', np.array([mx, my]), max(mhw * 1.56, 0.158 * ipd), 0.058 * ipd),
     ]
 
     keep = np.ones(len(F), bool)
@@ -869,11 +983,16 @@ def run_prep(cfg: dict):
         np.round((np.vstack([top_R, bot_R[-2:0:-1]]) - [X0, Y0]) * ss),
         np.round((np.vstack([top_L, bot_L[-2:0:-1]]) - [X0, Y0]) * ss),
     ]
+    # Keep Front8K_InnerFace strictly locked to the official 8K reference's bright luminous cheek skin!
+    # (Never let slightly darker Hunyuan chin triangles pull the official 8K face skin down!)
+    target_skin_rgb = None
     inner_face_rgb, nb_matched = compose_spotless_inner_face(
         face_8k, nb_aligned, almond_polys_ss,
         mouth_blend_y_px=int((eye_y + 0.22 * ipd - Y0) * ss),
         x_mid_px=int((x_mid - X0) * ss),
         mouth_half_w_px=int(0.17 * ipd * ss),
+        target_skin_rgb=target_skin_rgb,
+        mouth_y_px=int((my_c - Y0) * ss),
     )
     Image.fromarray(inner_face_rgb).save(work / 'Front8K_InnerFace.png')
 
@@ -946,18 +1065,30 @@ def run_prep(cfg: dict):
             down = np.c_[x_m, my_c + h]
             xy = np.vstack([up, down[-2:0:-1]])
             inn = np.c_[xy, mouth_surf(xy)]
-            sh, z_ref = np.array([0.0, 0.0]), float(np.median(rim[:, 2]))
+            z_ref = float(np.median(rim[:, 2]))
+            sh = np.array([0.0, 0.0])
+            if not Polygon(rim[:, :2]).is_valid:
+                for sx_t in (0.0, 1.5, -1.5, 3.0, -3.0, 5.0, -5.0):
+                    for sy_t in (0.0, 1.5, -1.5, 3.0, -3.0, 5.0, -5.0):
+                        sh_t = np.array([sx_t, sy_t])
+                        if Polygon(rim[:, :2] + (rim[:, 2:3] - z_ref) * sh_t).is_valid:
+                            sh = sh_t
+                            break
+                    if Polygon(rim[:, :2] + (rim[:, 2:3] - z_ref) * sh).is_valid:
+                        break
 
         o = rim[:, :2] + (rim[:, 2:3] - z_ref) * sh
         q = inn[:, :2] + (inn[:, 2:3] - z_ref) * sh
         outer = Polygon(o)
         assert outer.is_valid, f"Annulus {i} outer rim invalid: {explain_validity(outer)}"
-        # Guarantee inner opening `q` sits strictly inside `outer` with >= 12px clearance on any character
+        # Guarantee inner opening `q` sits strictly inside `outer` on any character
         if not outer.contains(Polygon(q)):
-            ctr_o = np.asarray(outer.centroid.coords[0])
-            for scale_try in np.linspace(0.97, 0.78, 12):
+            rp_in = outer.representative_point()
+            ctr_o = np.array([rp_in.x, rp_in.y], dtype=np.float64)
+            for scale_try in np.linspace(0.95, 0.15, 32):
                 q_try = ctr_o + (q - ctr_o) * scale_try
-                if outer.contains(Polygon(q_try)):
+                p_try = Polygon(q_try)
+                if p_try.is_valid and outer.contains(p_try):
                     q = q_try
                     inn[:, :2] = q - (inn[:, 2:3] - z_ref) * sh
                     break
@@ -990,20 +1121,45 @@ def run_prep(cfg: dict):
         ix = np.argmin(np.linalg.norm(ac + u[:, :, None] * delta - bd[:, None], axis=2), axis=1)
         rim_z = gaussian_filter1d(a[ix, 2] + u[np.arange(len(ix)), ix] * (b[ix, 2] - a[ix, 2]), 2.0, mode='wrap')
 
+        # For mouth (i == 2), find a safe expansion scale so the t=1.0 ring stays strictly inside `outer`.
+        mouth_scale = 1.0
+        mouth_use_radial = False
+        if i == 2:
+            xn = (up[:, 0] - mx_c) / max(1.0, m_hw)
+            fn = np.sqrt(np.maximum(0.0, 1.0 - xn * xn))
+            found_valid = False
+            for _mtry in range(14):
+                aa_try = np.c_[mx_c + (m_hw + 9.0 * mouth_scale) * xn,
+                               up[:, 1] * (1.0 - mouth_scale) + (my_c + 2.0 - 20.0 * fn) * mouth_scale]
+                bb_try = np.c_[mx_c + (m_hw + 9.0 * mouth_scale) * xn,
+                               down[:, 1] * (1.0 - mouth_scale) + (my_c + 2.0 + 20.0 * fn) * mouth_scale]
+                xy_try = np.vstack([aa_try, bb_try[-2:0:-1]])
+                if reverse:
+                    xy_try = xy_try[::-1]
+                p_try = Polygon(xy_try)
+                if p_try.is_valid and outer.contains(p_try) and Polygon(o, [xy_try]).is_valid:
+                    found_valid = True
+                    break
+                mouth_scale *= 0.78
+            if not found_valid:
+                mouth_use_radial = True
+
         verts = [rim]
         rings_idx = []
         patch_faces = []
         for t in (1.0, 0.75, 0.48, 0.23, 0.0):
-            if i < 2:
+            if i < 2 or mouth_use_radial:
                 xy_t = q + t * gap[:, None] * unit
-                p_depth = inn[:, 2] + (t ** 1.35) * (rim_z - inn[:, 2]) * 0.82
-                outer_xy = xy_t - (p_depth[:, None] - z_ref) * sh
-                p_depth = np.maximum(p_depth, eye_surf(outer_xy, eye_specs[i]) + inset * 0.82)
+                if i < 2:
+                    p_depth = inn[:, 2] + (t ** 1.35) * (rim_z - inn[:, 2]) * 0.82
+                    outer_xy = xy_t - (p_depth[:, None] - z_ref) * sh
+                    p_depth = np.maximum(p_depth, eye_surf(outer_xy, eye_specs[i]) + inset * 0.82)
+                else:
+                    p_depth = mouth_surf(xy_t)
             else:
-                xn = (up[:, 0] - mx_c) / max(1.0, m_hw)
-                fn = np.sqrt(np.maximum(0.0, 1.0 - xn * xn))
-                aa = np.c_[mx_c + (m_hw + 9.0 * t) * xn, up[:, 1] * (1.0 - t) + (my_c + 2.0 - 20.0 * fn) * t]
-                bb = np.c_[mx_c + (m_hw + 9.0 * t) * xn, down[:, 1] * (1.0 - t) + (my_c + 2.0 + 20.0 * fn) * t]
+                ts = t * mouth_scale
+                aa = np.c_[mx_c + (m_hw + 9.0 * ts) * xn, up[:, 1] * (1.0 - ts) + (my_c + 2.0 - 20.0 * fn) * ts]
+                bb = np.c_[mx_c + (m_hw + 9.0 * ts) * xn, down[:, 1] * (1.0 - ts) + (my_c + 2.0 + 20.0 * fn) * ts]
                 xy_t = np.vstack([aa, bb[-2:0:-1]])
                 if reverse:
                     xy_t = xy_t[::-1]
@@ -1091,7 +1247,8 @@ def run_prep(cfg: dict):
         cx_s = int(round((e['center'][0] - X0) * ss))
         cy_s = int(round((e['center'][1] - Y0) * ss))
         rad_s = rad_m * ss
-        sub = face_8k[cy_s - rad_s:cy_s + rad_s, cx_s - rad_s:cx_s + rad_s].copy()
+        # Use spotless bang-free nb_matched so bangs never cast shadows or debris into the eyeball texture!
+        sub = np.clip(nb_matched[cy_s - rad_s:cy_s + rad_s, cx_s - rad_s:cx_s + rad_s] + 0.5, 0, 255).astype(np.uint8)
         h_e, w_e = sub.shape[:2]
         yy, xx = np.indices((h_e, w_e), dtype=np.float32)
         mx = X0 + (cx_s - rad_s + xx + 0.5) / ss
@@ -1102,12 +1259,16 @@ def run_prep(cfg: dict):
         almond_s = np.round((np.vstack([e['top'], e['bottom'][-2:0:-1]]) - [X0, Y0]) * ss - [cx_s - rad_s, cy_s - rad_s]).astype(np.int32)
         in_alm = np.zeros((h_e, w_e), np.uint8)
         cv2.fillPoly(in_alm, [almond_s], 255)
-        in_alm = cv2.erode(in_alm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+        in_alm = cv2.erode(in_alm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
 
-        lum_e = 0.299 * sub[..., 0] + 0.587 * sub[..., 1] + 0.114 * sub[..., 2]
-        r_iris = 0.158 * ipd
-        is_lash_raw = (my < pupil_m[1] - 0.050 * ipd) & (lum_e < 115.0) & (dp > 0.044 * ipd)
-        is_lash = cv2.dilate(is_lash_raw.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0
+        sub_f = sub.astype(np.float32)
+        lum_e = 0.299 * sub_f[..., 0] + 0.587 * sub_f[..., 1] + 0.114 * sub_f[..., 2]
+        chroma_e = sub_f.max(axis=2) - sub_f.min(axis=2)
+        # Dynamically estimate true iris radius per eye (never clip large anime irises with a hardcoded 0.158*ipd!)
+        is_iris_px = in_alm & (dp < 0.235 * ipd) & ((chroma_e > 30.0) | (lum_e < 165.0)) & (my > pupil_m[1] - 0.18 * ipd)
+        r_iris = float(np.clip(np.percentile(dp[is_iris_px], 98.5) + 3.0, 0.158 * ipd, 0.228 * ipd)) if int(is_iris_px.sum()) >= 50 else 0.175 * ipd
+        is_lash_raw = (my < pupil_m[1] - 0.080 * ipd) & (lum_e < 92.0) & (chroma_e < 42.0) & (dp > 0.085 * ipd)
+        is_lash = cv2.dilate(is_lash_raw.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
         valid = in_alm & (~is_lash)
 
         out = sub.astype(np.float32).copy()
@@ -1167,9 +1328,10 @@ def run_prep(cfg: dict):
         skin_ref = np.median(nb_matched[int(nb_matched.shape[0] * 0.54):int(nb_matched.shape[0] * 0.66), int(nb_matched.shape[1] * 0.26):int(nb_matched.shape[1] * 0.42)].reshape(-1, 3), axis=0)
         d_skin = np.linalg.norm(sub - skin_ref[None, None, :], axis=2)
         lum = 0.299 * sub[..., 0] + 0.587 * sub[..., 1] + 0.114 * sub[..., 2]
-        alpha = np.clip((158.0 - lum) / 64.0, 0.0, 1.0)
-        is_iris_body = (dp < 0.165 * ipd) & (my > pupil_m[1] - 0.068 * ipd) & (my < pupil_m[1] + 0.140 * ipd)
-        alpha[(d_skin < 35.0) | is_iris_body | (dp < 0.055 * ipd)] = 0.0
+        chroma = sub.max(axis=2) - sub.min(axis=2)
+        alpha = np.clip((152.0 - lum) / 60.0, 0.0, 1.0)
+        is_iris_body = (dp < 0.205 * ipd) & ((chroma > 34.0) | ((my > pupil_m[1] - 0.075 * ipd) & (my < pupil_m[1] + 0.165 * ipd)))
+        alpha[(d_skin < 35.0) | is_iris_body | (dp < 0.075 * ipd)] = 0.0
 
         almond_s = np.round((np.vstack([e['top'], e['bottom'][-2:0:-1]]) - [X0, Y0]) * ss - [cx_s - rad_s, cy_s - rad_s]).astype(np.int32)
         in_alm = np.zeros((h_e, w_e), np.uint8)
@@ -1269,7 +1431,9 @@ def build_procedural_cel_hair_material(base_mat, name: str, base_rgb, shade_rgb,
 
     m = bpy.data.materials.new(name)
     m.use_nodes = True
-    m.use_backface_culling = base_mat.use_backface_culling
+    # ALWAYS enable backface culling on FrontHair (Slot 3) so Solidify material_offset=+1 on InnerFace (Slot 2 -> Slot 3)
+    # NEVER renders a reversed FrontHair shell over the face, lashes, brows, or mouth!
+    m.use_backface_culling = True
     nodes, links = m.node_tree.nodes, m.node_tree.links
     nodes.clear()
 
@@ -1375,16 +1539,30 @@ def run_assemble(cfg: dict):
     o = bpy.data.objects[cfg['head']]
     me = o.data
 
+    # CRITICAL SOLIDIFY MATERIAL-OFFSET CONTRACT (100% character-agnostic):
+    # SOLIDIFY uses material_offset = +1.
+    #   Slot 0: Head_Toon             -> +1 = Slot 1: ToonInk
+    #   Slot 2: FrontHair | Clean 8K  -> +1 = Slot 3: ToonInk  (crisp official 8K front bangs!)
+    #   Slot 4: InnerFace             -> +1 = Slot 5: InnerFace (self-guard! NEVER leaks hair into open mouth!)
+    # CRITICAL (universal): NEVER replace/patch front hair with a cropped Front8K rectangle by default!
+    # Keep 100% of hair unified on Head_Toon (Image_0_8K) so front bangs, side locks, and back hair have ZERO color seams!
+    use_proc_front_hair = bool(cfg.get('use_procedural_front_hair', False))
+    project_front8k_hair = bool(cfg.get('project_front8k_hair', False))
+    if use_proc_front_hair:
+        hair_mat = build_procedural_cel_hair_material(me.materials[0], 'FrontHair | InfiniteCel MToon', D['hair_base_rgb'], D['hair_shade_rgb'], D['hair_hi_rgb'])
+    elif project_front8k_hair and (work / 'face_8k_raw.png').exists():
+        hair_mat = unlit_tex_mat('FrontHair | Clean 8K', work / 'face_8k_raw.png', 'Front8K | CleanHair', 'Front8K', False, me.materials[0].use_backface_culling)
+    else:
+        hair_mat = build_procedural_cel_hair_material(me.materials[0], 'FrontHair | InfiniteCel MToon', D['hair_base_rgb'], D['hair_shade_rgb'], D['hair_hi_rgb'])
+    front_hair_mat_idx = len(me.materials)
+    me.materials.append(hair_mat)
+    if len(me.materials) >= 2:
+        me.materials.append(me.materials[1])  # ToonInk right after FrontHair
+
     face_mat = unlit_tex_mat('Front8K | Seamless InnerFace', work / 'Front8K_InnerFace.png', 'Front8K | InnerFace 4K', 'Front8K', False, me.materials[0].use_backface_culling)
     face_mat_idx = len(me.materials)
     me.materials.append(face_mat)
-
-    hair_mat = build_procedural_cel_hair_material(me.materials[0], 'FrontHair | InfiniteCel MToon', D['hair_base_rgb'], D['hair_shade_rgb'], D['hair_hi_rgb'])
-    front_hair_mat_idx = len(me.materials)
-    me.materials.append(hair_mat)
-    # CRITICAL: Solidify ToonInk uses relative material_offset = +1 -> append ToonInk slot right after FrontHair!
-    if len(me.materials) >= 2:
-        me.materials.append(me.materials[1])
+    me.materials.append(face_mat)  # Self-guard slot (+1 = InnerFace, NEVER FrontHair!)
 
     # Weld concentric quad loops + apply additive caterpillar smoothing + assign inner_skin & front_hair
     delta_co = D['co_smoothed'] - CO
@@ -1413,12 +1591,30 @@ def run_assemble(cfg: dict):
         if locked:
             bv[locked] += dv
 
-    use_proc_front_hair = bool(cfg.get('use_procedural_front_hair', False))
+    bm.normal_update()
     hair_verts = set()
     for fi in np.flatnonzero(D['front_hair_mask']):
         bf = bm.faces[int(fi)]
         if use_proc_front_hair:
             bf.material_index = front_hair_mat_idx
+        elif project_front8k_hair and bf.normal.y < -0.52:
+            # Project crisp official 8K front hair ONLY onto truly front-facing bang surfaces (zero oblique stretching!)
+            uvs_f = []
+            ok_uv = True
+            for loop in bf.loops:
+                v_co = loop.vert[locked] if locked else loop.vert.co
+                mx = (v_co.x - c_cam[0]) / pitch + 2047.5
+                my = 2047.5 - (v_co.z - c_cam[2]) / pitch
+                u8 = (mx - X0) / W_M
+                v8 = 1.0 - (my - Y0) / H_M
+                if u8 < 0.02 or u8 > 0.98 or v8 < 0.02 or v8 > 0.98:
+                    ok_uv = False
+                    break
+                uvs_f.append((u8, v8))
+            if ok_uv:
+                bf.material_index = front_hair_mat_idx
+                for loop, uv_p in zip(bf.loops, uvs_f):
+                    loop[uv_8k].uv = uv_p
         for loop in bf.loops:
             hair_verts.add(loop.vert)
     for v in hair_verts:

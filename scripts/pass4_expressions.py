@@ -101,7 +101,7 @@ def make_depth_shaded_oral_mat(name: str, front_rgb, deep_rgb, y_front: float, y
     import bpy
     m = bpy.data.materials.new(name)
     m.use_nodes = True
-    m.use_backface_culling = False
+    m.use_backface_culling = True
     nodes, links = m.node_tree.nodes, m.node_tree.links
     nodes.clear()
 
@@ -167,7 +167,7 @@ def make_lip_vermilion_mat(name: str, base_rgb, shade_rgb):
     import bpy
     m = bpy.data.materials.new(name)
     m.use_nodes = True
-    m.use_backface_culling = False
+    m.use_backface_culling = True
     nodes, links = m.node_tree.nodes, m.node_tree.links
     nodes.clear()
 
@@ -313,19 +313,21 @@ def detect_eye_landmarks(
             if len(dark_p):
                 lash_samples_rgb.append(np.median(dark_p, axis=0))
 
-        # Scan UP from yt_i - 12px (inside lash body, skips any 1-2px bright sclera bleed at rim!)
-        # Find highest dark lash pixel contiguous with lash band within 115px above yt_i
-        sy_scan0 = max(10, sy_top - int(10 * ss))
-        sy_scan1 = max(10, sy_top - int(115 * ss))
-        # Walk upward from sy_scan0 until we hit 8 consecutive clean peach-skin pixels
+        # Scan UP from yt_i - 8px (inside lash body, skips any 1-2px bright sclera bleed at rim!)
+        # Find where the contiguous dark lash band ends (4 consecutive non-dark pixels col_lum > 155,
+        # which works even when bangs sit right above the upper lash!).
+        sy_scan0 = max(10, sy_top - int(8 * ss))
+        sy_scan1 = max(10, sy_top - int(135 * ss))
         found_top = None
         for sy in range(sy_scan0, sy_scan1, -1):
-            if np.all(col_lum[max(0, sy - 10):sy + 1] > 188.0) and np.all(col_dsk[max(0, sy - 10):sy + 1] < 42.0):
+            if np.all(col_lum[max(0, sy - 4):sy + 1] > 155.0):
                 found_top = Y0 + sy / ss
                 break
         if found_top is not None:
-            th = max(14.0, min(0.105 * ipd, yt_i - found_top))
+            th = max(14.0, min(0.125 * ipd, yt_i - found_top))
             lash_thick[idx] = th
+        else:
+            lash_thick[idx] = np.nan
 
         # Detect eyebrow (very dark line in band 135..265 px above yt_i)
         b_lo = max(0, sy_top - int(0.275 * ipd * ss))
@@ -347,10 +349,19 @@ def detect_eye_landmarks(
                 y_crease[idx] = Y0 + c_min_i / ss
 
     # Robust fill & smooth for lash_thick, y_crease, y_brow
-    # Keep lash thickness smooth & slightly tapered only at very inner corner
-    med_thick = float(np.median(lash_thick[int(0.25 * N):int(0.75 * N)]))
-    lash_thick = np.clip(lash_thick, 0.45 * med_thick, 1.45 * med_thick)
-    lash_thick = gaussian1d_np(lash_thick, 5.0)
+    # Interpolate any NaN columns from valid neighbors (never fall back to a short constant!)
+    good_lt = np.isfinite(lash_thick)
+    if good_lt.sum() >= 6:
+        lash_thick = np.interp(xs, xs[good_lt], lash_thick[good_lt])
+    else:
+        lash_thick = np.full(N, 0.080 * ipd, dtype=np.float64)
+    # CRITICAL (universal): Never let Gaussian smoothing dip below the true peak of the black upper lash!
+    # Take max(smoothed, raw) + 10px clean-skin safety buffer so ZERO dark lash pixels EVER enter the stretched eyelid skin band!
+    raw_lt = np.clip(lash_thick.copy(), 0.020 * ipd, 0.125 * ipd)
+    med_thick = float(np.clip(np.median(raw_lt[int(0.25 * N):int(0.75 * N)]), 0.020 * ipd, 0.115 * ipd))
+    lt_clamped = np.clip(raw_lt, 0.45 * med_thick, min(1.50 * med_thick, 0.128 * ipd))
+    lash_thick = np.maximum(gaussian1d_np(lt_clamped, 4.0), lt_clamped) + 10.0
+    lash_thick = gaussian1d_np(lash_thick, 2.0)
     y_lash_top = yt - lash_thick
 
     # Fill NaNs in y_crease and y_brow by interpolation then smooth
@@ -682,6 +693,11 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         eye_lms[side] = lm
         eye_surfs[side] = surf
 
+    # Scale-invariant unit factor: canonical normalized anime head has IPD ~ 88 mm (head_scale ~= 1.0).
+    # Scaling physical mm constants by head_scale makes Pass 4 100% invariant to head world scale!
+    head_scale = float(np.clip((ipd * pitch) / 0.088, 0.5, 4.0))
+    print(f"[Pass4] Auto head_scale={head_scale:.3f} (IPD={ipd*pitch*1000:.1f} mm)")
+
     # -------------------------------------------------------------------------
     # STEP 2: VRoid Shallow-Curvature Recessed Cornea on OpenTopo | Globe.R/L
     #         + Flush Neutral Alignment on OpenTopo | LashCollar.R/L
@@ -703,11 +719,11 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         r2 = ((gpx[:, 0] - lm['cx']) / rx_px) ** 2 + ((gpx[:, 1] - lm['cy']) / ry_px) ** 2
         r2 = np.clip(r2, 0.0, 1.4)
 
-        # VRoid / Genshin shallow recessed cornea:
-        # Strictly 2.85 mm behind the STRAIGHT rim-to-rim CHORD at apex + gentle 2.4 mm curvature!
-        # Guarantees ZERO linear-interpolation clipping at 25%, 50%, 75%, AND 100% blink!
-        clearance_mm = 2.85
-        shallow_curve_mm = 2.40
+        # VRoid / Genshin shallow recessed cornea scaled by head_scale:
+        # Strictly 3.90 * head_scale mm behind the STRAIGHT rim-to-rim CHORD at apex so upper white sclera
+        # NEVER pokes through descending upper-eyelid skin under the eyebrows during Blink 50-100% / angry!
+        clearance_mm = 3.90 * head_scale
+        shallow_curve_mm = 2.60 * head_scale
         z_new_mm = z_chord_g - clearance_mm - shallow_curve_mm * r2
 
         old_max_fwd = float(gpx[:, 2].max())
@@ -739,10 +755,17 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
     #   3b) Watertight 3D inward-rolled vermilion lips (3 rings) + welded deep oral pocket (6 rings + cap)
     # -------------------------------------------------------------------------
     # Append new materials cleanly (ToonInkWidth = 0.0 on all new verts -> zero Solidify outline bleed!)
+    # Ensure any SOLIDIFY outline modifier on head has use_rim=False and all T2 eye/lip/oral mats use backface culling
+    # so Solidify(material_offset=+1) NEVER draws a reversed pink lip shell over Eyelid RimDark or caps Oral Pocket shut!
+    for _mod in head.modifiers:
+        if _mod.type == 'SOLIDIFY':
+            _mod.use_rim = False
     avg_lash_rgb = 0.5 * (eye_lms['R']['lash_rgb'] + eye_lms['L']['lash_rgb'])
-    mat_eye_rim = make_unlit_color_mat('OpenTopo | Eyelid RimDark', avg_lash_rgb * 0.88, backface=False)
+    mat_eye_rim = make_unlit_color_mat('OpenTopo | Eyelid RimDark', avg_lash_rgb * 0.88, backface=True)
     mat_lip_outer = make_lip_vermilion_mat('T2 | Lip Vermilion Outer', [240, 184, 178], [218, 152, 150])
+    mat_lip_outer.use_backface_culling = True
     mat_lip_inner = make_lip_vermilion_mat('T2 | Lip Vermilion Inner', [216, 134, 140], [182, 98, 108])
+    mat_lip_inner.use_backface_culling = True
 
     # Measure mouth center from assets before editing bmesh
     v2 = D['verts2']
@@ -767,11 +790,16 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         y_deep=-mouth_fwd_m + 0.0220,
     )
 
+    # SOLIDIFY-SAFE SLOT PADDING: duplicate each non-outline Pass 4 material right after itself so
+    # SOLIDIFY(material_offset=+1) NEVER leaks Eyelid RimDark -> Lip Pink or Lip -> Oral Pocket!
     idx_mat_eye_rim = len(me.materials)
+    me.materials.append(mat_eye_rim)
     me.materials.append(mat_eye_rim)
     idx_mat_lip_outer = len(me.materials)
     me.materials.append(mat_lip_outer)
+    me.materials.append(mat_lip_outer)
     idx_mat_lip_inner = len(me.materials)
+    me.materials.append(mat_lip_inner)
     me.materials.append(mat_lip_inner)
     idx_mat_oral = len(me.materials)
     me.materials.append(mat_oral_pocket)
@@ -844,11 +872,11 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         loop_px = world_to_px(loop_co)
         ctr_xy = np.array([lm['cx'], lm['cy']], dtype=np.float64)
 
-        # Tuck inward ~5.5 px (~0.78 mm) toward eye center & recess to z_chord - 2.30 mm (touching right up to globe!)
+        # Tuck inward ~5.5 px toward eye center & recess to z_chord - 2.30 * head_scale mm
         to_in = ctr_xy[None, :] - loop_px[:, :2]
         to_in_u = to_in / np.maximum(1e-6, np.linalg.norm(to_in, axis=1, keepdims=True))
         seal_xy = loop_px[:, :2] + 5.5 * to_in_u
-        seal_z = surf['eval_chord'](seal_xy) - 2.30
+        seal_z = surf['eval_chord'](seal_xy) - 2.30 * head_scale
         seal_w = px_to_world(np.c_[seal_xy, seal_z])
 
         new_ring = []
@@ -897,15 +925,20 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
             break
         k = (k - 1) % M_lip
 
-    # Look at the parent ring (ring4) linked to each arc vertex to determine which arc is upper (+Z) vs lower (-Z)
+    # Look at the outer skin (2-hop away from lip_loop) to reliably determine which arc is upper (+Z) vs lower (-Z),
+    # and also record the topological upper/lower polarity of the immediate outer neighbor ring (ring4)!
+    lip_set = set(lip_loop)
     def arc_mean_z(idxs):
         zs = []
         for idx in idxs[1:-1]:
             v = lip_loop[idx]
             for e in v.link_edges:
                 ov = e.other_vert(v)
-                if ov not in lip_loop:
-                    zs.append(get_v_co(ov).z)
+                if ov not in lip_set:
+                    for e2 in ov.link_edges:
+                        ov2 = e2.other_vert(ov)
+                        if ov2 not in lip_set and ov2 != v:
+                            zs.append(get_v_co(ov2).z)
         return float(np.mean(zs)) if zs else float(lip_co[idxs, 2].mean())
 
     if arc_mean_z(arc_a) >= arc_mean_z(arc_b):
@@ -1065,10 +1098,16 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
     #   receive bit-for-bit identical displacement (ZERO hairline UV-seam cracks!).
     # -------------------------------------------------------------------------
     sk_head = me.shape_keys
+    if sk_head is None:
+        head.shape_key_add(name='Basis', from_mix=False)
+        sk_head = me.shape_keys
     basis_co = np.empty((n_verts_total, 3), dtype=np.float64)
     neutral_co = np.empty((n_verts_total, 3), dtype=np.float64)
     sk_head.key_blocks['Basis'].data.foreach_get('co', basis_co.ravel())
-    sk_head.key_blocks['Face_Shape'].data.foreach_get('co', neutral_co.ravel())
+    if 'Face_Shape' in sk_head.key_blocks:
+        sk_head.key_blocks['Face_Shape'].data.foreach_get('co', neutral_co.ravel())
+    else:
+        neutral_co[:] = basis_co
 
     _, rep, rev = np.unique(np.round(neutral_co, 6), axis=0, return_index=True, return_inverse=True)
     rev = rev.ravel()
@@ -1089,28 +1128,37 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
     loop_mi = np.repeat(poly_mats, poly_ltot)
     rep_has_mat[rev[loop_vi], loop_mi] = True
 
-    # Identify strict hair/accessory exclusion on welded 3D points:
-    # - NEVER move FrontHair (mat 3) or any point touching FrontHair!
-    # - For eye/brow/mouth skin: allow mat 2, mat >= 5, AND adjacent mat 0 skin (e.g. outer eyelash & chin!)
-    #   while strictly rejecting any floating 3D hair bangs, side-locks, or gold hairpin!
-    is_front_hair_rep = rep_has_mat[:, 3] if n_mats > 3 else np.zeros(n_rep, dtype=bool)
-    is_t2_or_inner = rep_has_mat[:, 2].copy()
-    for mi in range(5, n_mats):
-        is_t2_or_inner |= rep_has_mat[:, mi]
+    # Identify strict hair/accessory exclusion on welded 3D points BY MATERIAL NAME (slot-index agnostic!):
+    # - NEVER move FrontHair or any point touching FrontHair!
+    # - For eye/brow/mouth skin: allow InnerFace, T2 seal/oral mats, AND adjacent mat 0 skin
+    is_front_hair_rep = np.zeros(n_rep, dtype=bool)
+    inner_face_rep = np.zeros(n_rep, dtype=bool)
+    is_t2_or_inner = np.zeros(n_rep, dtype=bool)
+    for mi, mat in enumerate(me.materials):
+        mname = mat.name if mat else ''
+        if 'FrontHair' in mname:
+            is_front_hair_rep |= rep_has_mat[:, mi]
+        elif ('InnerFace' in mname) or ('Front8K' in mname):
+            inner_face_rep |= rep_has_mat[:, mi]
+            is_t2_or_inner |= rep_has_mat[:, mi]
+        elif mname.startswith('T2 |') or ('EyeSeal' in mname) or ('Eyelid' in mname) or ('RimDark' in mname) or ('Oral' in mname) or ('Lip' in mname):
+            is_t2_or_inner |= rep_has_mat[:, mi]
 
-    # Fit smooth global front-face quadratic z_face_global(x, y) from pure inner-face points (mat 2)
-    face_fit_m = rep_has_mat[:, 2] & (~is_front_hair_rep) & (np.abs(rep_px[:, 0] - x_mid) < 0.85 * ipd)
+    # Fit smooth global front-face quadratic z_face_global(x, y) from pure inner-face points (uses head_scale defined in STEP 2)
+    face_fit_m = inner_face_rep & (~is_front_hair_rep) & (np.abs(rep_px[:, 0] - x_mid) < 0.85 * ipd)
     face_ctr_g = np.array([x_mid, eye_y + 0.15 * ipd], dtype=np.float64)
     face_coef_g = fit_quad_2d(rep_px[face_fit_m, :2], rep_px[face_fit_m, 2], face_ctr_g, scale=700.0)
     z_face_rep = eval_quad_2d(rep_px[:, :2], face_ctr_g, face_coef_g, scale=700.0)
-    is_near_face_depth = (rep_px[:, 2] > z_face_rep - 32.0) & (rep_px[:, 2] < z_face_rep + 8.5)
-    is_movable_rep = (~is_front_hair_rep) & (is_t2_or_inner | (rep_has_mat[:, 0] & is_near_face_depth))
-    # Never move gold hairpin or outer side-hair strands beyond eye outer corner!
+    is_near_face_depth = (rep_px[:, 2] > z_face_rep - 32.0 * head_scale) & (rep_px[:, 2] < z_face_rep + 12.0 * head_scale)
+    # CRITICAL: Never freeze InnerFace / EyeSeal / Oral vertices during blink even if a boundary edge touches FrontHair!
+    is_movable_rep = is_t2_or_inner | ((~is_front_hair_rep) & rep_has_mat[:, 0] & is_near_face_depth)
+    # Never move gold hairpin or outer side-hair strands far outside eye outer corner
+    # (keep threshold beyond out_pad = 0.11*ipd so wx smoothly hits 0.0 BEFORE is_temple_hair begins -> ZERO 14mm edge cliff!)
     is_temple_hair = (
         rep_has_mat[:, 0] & (~is_t2_or_inner)
         & (
-            (rep_px[:, 0] < eye_lms['R']['xmin'] - 0.015 * ipd)
-            | (rep_px[:, 0] > eye_lms['L']['xmax'] + 0.015 * ipd)
+            (rep_px[:, 0] < eye_lms['R']['xmin'] - 0.14 * ipd)
+            | (rep_px[:, 0] > eye_lms['L']['xmax'] + 0.14 * ipd)
         )
         & (rep_px[:, 1] < eye_y + 0.25 * ipd)
     )
@@ -1259,50 +1307,43 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         u_out_dist = np.maximum(0.0, 0.16 - u_raw) / 0.16 if side == 'R' else np.maximum(0.0, u_raw - 0.84) / 0.16
         w_outer_wing = smoothstep5(1.0 - np.maximum(0.0, (np.abs(u_raw - (0.0 if side == 'R' else 1.0)) - 0.04) / 0.16))
         if mode == 'blink':
-            # V5: Relaxed graceful anime closed-eye arc (︶):
-            # - Smoothly sits at ~76% down with gentle curve (no steep U-bowl hook at inner corner!)
-            # - Outer wing glides cleanly downward WITH the closed lash arc so there is ZERO hollow V-fork!
+            # V6: Delicate, razor-clean anime closed-eye arc (︶):
             arc_blink = 0.22 * lm['H_max'] * (np.sin(PI * u_c) ** 0.95)
-            # Slightly lower inner & outer endpoints subtly (+5% H_max) so inner corner flows organically
             end_relax = 0.05 * lm['H_max']
             y_close = y_chord + end_relax + arc_blink
-            # Full-width airtight overlap including outer-corner wing collapse (eliminates hollow triangle!)
             seam_w = 0.22 + 0.78 * (np.sin(PI * u_c) ** 0.30)
-            dy_up_rim = (y_close - yt) + 6.0 * seam_w
-            dy_dn_rim = (y_close - yb) - 5.2 * seam_w
-            # Smooth outer-tail follow: pull painted outer eyeliner flick gently down into one single sleek curve
+            dy_up_rim = (y_close - yt) + 2.4 * seam_w
+            dy_dn_rim = (y_close - yb) - 2.0 * seam_w
             wing_drop = 0.042 * ipd * w_outer_wing
             dy_up_rim = dy_up_rim + wing_drop * wx * (1.0 - np.sin(PI * u_c) ** 0.50)
             dy_dn_rim = dy_dn_rim + 0.45 * wing_drop * wx * (1.0 - np.sin(PI * u_c) ** 0.50)
-            w_crease_fac = 0.18
+            w_crease_fac = 0.04
         elif mode == 'happy':
-            # V5: Joyful single-stroke anime (^ ^) crescent smile:
-            # - Outer corner lifts & closes cleanly WITH the outer eyeliner flick -> ZERO hollow V-fork triangle!
+            # V6: Joyful single-stroke anime (^ ^) crescent smile:
             arch = 0.24 * lm['H_max'] * (np.sin(PI * u_c) ** 1.00)
             y_close = y_chord - arch - 0.04 * lm['H_max'] * w_outer_wing
             seam_w = 0.26 + 0.74 * (np.sin(PI * u_c) ** 0.28)
-            dy_up_rim = (y_close - yt) + 6.2 * seam_w
-            dy_dn_rim = (y_close - yb) - 5.5 * seam_w
-            # Collapse outer-corner upper & lower wing cleanly onto the same crescent tail!
+            dy_up_rim = (y_close - yt) + 2.6 * seam_w
+            dy_dn_rim = (y_close - yb) - 2.2 * seam_w
             dy_dn_rim = dy_dn_rim - 0.022 * ipd * w_outer_wing * wx
-            w_crease_fac = 0.14
+            w_crease_fac = 0.04
         elif mode == 'sad':
-            # Worried/gentle sad eye: inner upper lid tilts up slightly, outer upper lid droops softly
+            # Expressive worried/gentle sad eye: inner upper lid lifts clearly, outer upper lid droops softly
             u_in = u_c if side == 'R' else (1.0 - u_c)  # 0=outer, 1=inner
-            dy_up_rim = (0.14 * H) * (1.0 - u_in) ** 1.2 - (0.04 * H) * (u_in ** 1.4)
-            dy_dn_rim = -(0.07 * H) * (np.sin(PI * u_c) ** 1.0)
-            w_crease_fac = 0.22
+            dy_up_rim = (0.22 * H) * (1.0 - u_in) ** 1.15 - (0.08 * H) * (u_in ** 1.3)
+            dy_dn_rim = -(0.10 * H) * (np.sin(PI * u_c) ** 0.95)
+            w_crease_fac = 0.26
         elif mode == 'angry':
-            # Sharp determined anime glare: inner upper lid drops strongly, lower lid tightens up
+            # Sharp unmistakable anime glare: inner upper lid tilts cleanly downward without heavy bar bunching
             u_in = u_c if side == 'R' else (1.0 - u_c)  # 0=outer, 1=inner
-            dy_up_rim = (0.29 * H) * (0.18 + 0.82 * (u_in ** 1.15)) * (np.sin(PI * u_c) ** 0.55)
-            dy_dn_rim = -(0.15 * H) * (np.sin(PI * u_c) ** 0.85)
+            dy_up_rim = (0.28 * H) * (0.14 + 0.86 * (u_in ** 1.15)) * (np.sin(PI * u_c) ** 0.55)
+            dy_dn_rim = -(0.18 * H) * (np.sin(PI * u_c) ** 0.85)
             w_crease_fac = 0.24
         elif mode == 'surprised':
-            # Wide-eyed anime surprise: upper lid lifts cleanly, lower lid drops slightly
-            dy_up_rim = -(0.095 * H) * (np.sin(PI * u_c) ** 0.85)
-            dy_dn_rim = +(0.040 * H) * (np.sin(PI * u_c) ** 0.90)
-            w_crease_fac = 0.35
+            # Wide-eyed anime surprise: upper lid lifts clearly, lower lid drops cleanly
+            dy_up_rim = -(0.145 * H) * (np.sin(PI * u_c) ** 0.80)
+            dy_dn_rim = +(0.075 * H) * (np.sin(PI * u_c) ** 0.85)
+            w_crease_fac = 0.40
         else:
             raise ValueError(mode)
 
@@ -1312,39 +1353,41 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         # For LashCollar, upper collar overhangs downward past yt into the opening -> classify by distance to yt vs yb!
         is_up = yi <= y_split
 
-        # Vertical weights & sleek anime closed-lash slimming (V4):
-        #   - On open-eye modes (sad/angry/surprised): lash band [y_lt..yt] stays 100% rigid (keep_ratio = 1.0).
-        #   - On closed-eye modes (blink/happy): gently slim the thick open-eye lash band [y_lt..yt] down to
-        #     ~50% thickness (tapered gracefully toward corners) so closed eyes read as crisp, delicate anime
-        #     linework instead of a heavy dark marker bar! Clean peach skin [y_cr..y_lt] stretches smoothly to y_lt_new.
-        y_brow_guard = y_br + 14.0
+        # Vertical weights & sleek anime closed-lash slimming (V7 — STRICT EYEBROW FREEZE!):
+        # CRITICAL (universal): Blinking MUST NEVER move or distort the eyebrows!
+        # Hard-lock y_brow_guard strictly BELOW the eyebrows (y_br + 18.0) so w_up == 0.0 everywhere on/above eyebrows!
+        y_brow_guard = y_br + 18.0
+        y_cr_eff = np.maximum(y_brow_guard + 12.0, np.minimum(y_cr, y_lt - 0.042 * ipd))
         w_up = np.zeros_like(yi)
         m_rigid = is_up & (yi >= y_lt)
-        m_skin = is_up & (yi < y_lt) & (yi >= y_cr)
-        m_above = is_up & (yi < y_cr) & (yi > y_brow_guard)
+        m_skin = is_up & (yi < y_lt) & (yi >= y_cr_eff)
+        m_above = is_up & (yi < y_cr_eff) & (yi > y_brow_guard)
 
         w_up[m_rigid] = 1.0
-        s_skin = (yi[m_skin] - y_cr[m_skin]) / np.maximum(8.0, y_lt[m_skin] - y_cr[m_skin])
+        s_skin = (yi[m_skin] - y_cr_eff[m_skin]) / np.maximum(14.0, y_lt[m_skin] - y_cr_eff[m_skin])
         w_up[m_skin] = w_crease_fac + (1.0 - w_crease_fac) * smoothstep5(s_skin)
-        s_abv = (yi[m_above] - y_brow_guard[m_above]) / np.maximum(8.0, y_cr[m_above] - y_brow_guard[m_above])
+        s_abv = (yi[m_above] - y_brow_guard[m_above]) / np.maximum(12.0, y_cr_eff[m_above] - y_brow_guard[m_above])
         w_up[m_above] = w_crease_fac * smoothstep5(s_abv)
 
-        if (not is_collar) and (mode in ('blink', 'happy')):
+        if (not is_collar) and (mode in ('blink', 'happy', 'angry')):
             # Compress lash thickness smoothly: at yi=yt -> extra_dn=0; at yi=y_lt -> extra_dn=(1 - keep_r)*(yt - y_lt)
-            # So y_lt drops closer to yt_new, halving the visible dark lash stroke while stretching pure skin above y_lt!
-            keep_r = 0.32 if mode == 'blink' else 0.30
-            lash_h = np.maximum(0.0, yt - y_lt)
-            # Taper compression evenly across full eye width including inner/outer corners for delicate anime linework
-            comp_env = 0.65 + 0.35 * (np.sin(PI * u_c) ** 0.35)
+            # Allow full detected lash_h up to 0.125*ipd so ZERO black lash pixels leak into the stretched skin band!
+            # In 'angry', 0.48 compression keeps the descending upper lash sleek instead of a thick boxy bar.
+            keep_r = 0.20 if mode in ('blink', 'happy') else 0.48
+            lash_h = np.clip(yt - y_lt, 0.0, 0.135 * ipd)
+            comp_env = 0.78 + 0.22 * (np.sin(PI * u_c) ** 0.35)
             extra_at_ylt = (1.0 - keep_r) * lash_h * comp_env
             dy_up_base = np.zeros_like(yi)
-            # Inside lash band [y_lt..yt]: linear compression from extra_at_ylt at y_lt to 0 at yt (and 0 below yt)
-            s_lash = np.clip((yt[m_rigid] - yi[m_rigid]) / np.maximum(4.0, lash_h[m_rigid]), 0.0, 1.0)
+            s_lash = np.clip((yt[m_rigid] - yi[m_rigid]) / np.maximum(6.0, lash_h[m_rigid]), 0.0, 1.0)
             dy_up_base[m_rigid] = dy_up_rim[m_rigid] + extra_at_ylt[m_rigid] * s_lash
-            # Clean eyelid skin [y_cr..y_lt] & above crease follow dy_at_ylt = dy_up_rim + extra_at_ylt seamlessly!
             dy_at_ylt = dy_up_rim + extra_at_ylt
             dy_up_base[m_skin] = w_up[m_skin] * dy_at_ylt[m_skin]
             dy_up_base[m_above] = w_up[m_above] * dy_at_ylt[m_above]
+        elif is_collar and (mode in ('blink', 'happy')):
+            # CRITICAL (universal): Collapse ENTIRE LashCollar (upper + lower) onto closed seam AND tuck -3.2 mm
+            # cleanly behind the opaque closed eyelid skin so ZERO spiky black chunks or hanging lumps appear!
+            y_target_c = yt + dy_up_rim
+            dy_up_base = (y_target_c - yi) * 0.96
         else:
             dy_up_base = w_up * dy_up_rim
 
@@ -1359,15 +1402,12 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         s_dn = 1.0 - (yi[m_dn_chk] - (yb[m_dn_chk] + 4.0)) / max(10.0, low_span - 4.0)
         w_dn[m_dn_chk] = smoothstep5(s_dn)
 
-        # Combine with smooth horizontal falloff
-        dy_px = wx * (dy_up_base + w_dn * dy_dn_rim)
-        w_tot = wx * np.maximum(w_up, w_dn)
-
-        # For LashCollar: tuck inward overhang 92% onto the exact closed seam in blink/happy AND tuck -0.14 mm
-        # cleanly behind the upper closed lash so outer lash feathers NEVER double-stack thick black at corners!
+        # Combine with smooth horizontal falloff (full-width collapse for LashCollar in closed modes!)
         if is_collar and mode in ('blink', 'happy'):
-            overhang = np.clip(yi - yt, 0.0, 55.0) * is_up
-            dy_px = dy_px - (0.94 if mode == 'happy' else 0.92) * overhang * wx
+            dy_px = dy_up_base
+        else:
+            dy_px = wx * (dy_up_base + w_dn * dy_dn_rim)
+        w_tot = wx * np.maximum(w_up, w_dn)
 
         x_new = xi.copy()
         y_new = yi + dy_px
@@ -1378,10 +1418,10 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         res_0 = zi - z_surf_0
 
         if is_collar:
-            # Open modes: collar hugs z_lid + 0.14 mm strictly; closed modes: tucks -0.14 mm cleanly behind
-            # upper closed lash (+0.28 mm) so outer corner has ZERO double-stacked dark feather thickness!
+            # Open modes: collar hugs z_lid + 0.14 mm strictly; closed modes: tucks -3.2 mm cleanly behind
+            # opaque closed eyelid skin so ONLY the sleek compressed lash line on Mesh_0 is visible!
             if mode in ('blink', 'happy'):
-                z_new = z_surf_1 - 0.14
+                z_new = z_surf_1 - 3.20 * head_scale
             else:
                 z_new = z_surf_1 + 0.14
         else:
@@ -1448,7 +1488,7 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
             sm_mask = wm.copy()
             for vi in seal_s:
                 sm_mask[vi] = 0.0
-            dw = laplacian_smooth_masked_y_rep(dw, sm_mask, iters=8, lam=0.45)
+            dw = laplacian_smooth_masked_y_rep(dw, sm_mask, iters=18, lam=0.50)
             dw = enforce_eye_chord_clearance_rep(dw, side, seal_s)
             add_head_key_from_rep(kname, dw)
 
@@ -1463,7 +1503,7 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         sm_mask = np.maximum(wm_r, wm_l)
         for vi in (seal_r_rep | seal_l_rep):
             sm_mask[vi] = 0.0
-        dw = laplacian_smooth_masked_y_rep(dw, sm_mask, iters=5, lam=0.35)
+        dw = laplacian_smooth_masked_y_rep(dw, sm_mask, iters=10, lam=0.45)
         add_head_key_from_rep(kname, dw)
 
         dc_r, _ = compute_eye_delta(cr_px, 'R', mode, np.ones(len(cr_px), bool), True)
@@ -1530,25 +1570,28 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
             z_new = zi + dz_surf
 
             delta_rep[idx] += px_to_world(np.c_[x_new, y_new, z_new]) - px_to_world(np.c_[xi, yi, zi])
+        # Smooth brow displacement field across welded forehead mesh so surprised/angry brows NEVER show serrated edges!
+        b_sm = (np.linalg.norm(delta_rep, axis=1) > 1e-5).astype(np.float64)
+        delta_rep = laplacian_smooth_masked_y_rep(delta_rep, b_sm, iters=8, lam=0.45)
         add_head_key_from_rep(kname, delta_rep)
 
     # Note: -y_px is UPWARD on the face, +y_px is DOWNWARD!
-    build_brow_key('brow_happy',     dy_inner_px=-14.0, dy_mid_px=-18.0, dy_outer_px=-10.0)
-    build_brow_key('brow_sad',       dy_inner_px=-24.0, dy_mid_px=-4.0,  dy_outer_px=+18.0, dx_inward_px=+7.0)
-    build_brow_key('brow_angry',     dy_inner_px=+32.0, dy_mid_px=+6.0,  dy_outer_px=-14.0, dx_inward_px=+10.0)
-    build_brow_key('brow_surprised', dy_inner_px=-26.0, dy_mid_px=-30.0, dy_outer_px=-18.0)
+    build_brow_key('brow_happy',     dy_inner_px=-18.0, dy_mid_px=-22.0, dy_outer_px=-14.0)
+    build_brow_key('brow_sad',       dy_inner_px=-32.0, dy_mid_px=-6.0,  dy_outer_px=+20.0, dx_inward_px=+10.0)
+    build_brow_key('brow_angry',     dy_inner_px=+38.0, dy_mid_px=+10.0, dy_outer_px=-18.0, dx_inward_px=+12.0)
+    build_brow_key('brow_surprised', dy_inner_px=-32.0, dy_mid_px=-36.0, dy_outer_px=-22.0)
     print("[Pass4] Built welded-rep tangential brow shape keys (brow_happy/sad/angry/surprised)")
 
     # -------------------------------------------------------------------------
     # 5C. Watertight 3D Anatomical Jaw-Arc Mouth Visemes & Emotions (welded rep!)
     # -------------------------------------------------------------------------
-    jaw_hinge_y = -mouth_fwd_m + 0.085
-    jaw_hinge_z = mouth_ctr_w[2] + 0.058
+    jaw_hinge_y = -mouth_fwd_m + 0.085 * head_scale
+    jaw_hinge_z = mouth_ctr_w[2] + 0.058 * head_scale
 
     def jaw_arc_offset(pts_w: np.ndarray, dz_drop_m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         ry = pts_w[:, 1] - jaw_hinge_y
         rz = pts_w[:, 2] - jaw_hinge_z
-        theta = dz_drop_m / np.maximum(0.045, -ry)
+        theta = dz_drop_m / np.maximum(0.045 * head_scale, -ry)
         c_t = np.cos(theta)
         s_t = np.sin(theta)
         dy = (ry * c_t + rz * s_t) - ry
@@ -1590,6 +1633,15 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         tongue_dy_mm: float = 0.0,
         teeth_dz_mm: float = 0.0,
     ):
+        # Scale all physical mm displacements by head_scale so visemes open identically on 64mm real heads and ~213mm raw Hunyuan heads!
+        up_lift_mm = up_lift_mm * head_scale
+        dn_drop_mm = dn_drop_mm * head_scale
+        corner_dz_mm = corner_dz_mm * head_scale
+        pucker_fwd_mm = pucker_fwd_mm * head_scale
+        tongue_dz_mm = tongue_dz_mm * head_scale
+        tongue_dy_mm = tongue_dy_mm * head_scale
+        teeth_dz_mm = teeth_dz_mm * head_scale
+
         delta_rep = np.zeros((n_rep, 3), dtype=np.float64)
         dx_m = np.zeros(len(m_idx), dtype=np.float64)
         dy_m = np.zeros(len(m_idx), dtype=np.float64)
@@ -1601,18 +1653,53 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         bell_dn = np.maximum(0.0, 1.0 - u_c * u_c) ** dn_arch_pow
 
         dist_out_x = np.maximum(0.0, np.abs(m_co0[:, 0] - mouth_ctr_w[0]) - mouth_half_w_m)
-        wx_cheek = smoothstep5(1.0 - dist_out_x / (0.040))
+        wx_cheek = smoothstep5(1.0 - dist_out_x / (0.026 * head_scale))
 
         up_dz_rim = (up_lift_mm * 0.001) * bell_up + (corner_dz_mm * 0.001) * (1.0 - bell_up) * wx_cheek
         dn_dz_rim = (dn_drop_mm * 0.001) * bell_dn + (corner_dz_mm * 0.001) * (1.0 - bell_dn) * wx_cheek
 
         dz_from_seam = m_co0[:, 2] - mouth_ctr_w[2]
+        # Propagate topological upper/lower polarity from lip_loop (ring 0) outward 5 hops across the entire
+        # mouth annulus (ring4->ring3->ring2->ring1->ring0) via BFS on the welded graph so even strongly smiling
+        # anime mouths open wide & symmetric with ZERO pinched corners!
         is_up_skin = is_outer_skin & (dz_from_seam >= 0.0)
         is_dn_skin = is_outer_skin & (dz_from_seam < 0.0)
+        if not hasattr(build_mouth_key, '_adj_pol_override'):
+            loc_of_rep = {int(ri_v): lk for lk, ri_v in enumerate(m_idx)}
+            # Build local adjacency list for mouth ROI
+            loc_adj = [[] for _ in range(len(m_idx))]
+            for ea, eb in zip(edge_a, edge_b):
+                ea_i, eb_i = int(ea), int(eb)
+                la, lb = loc_of_rep.get(ea_i), loc_of_rep.get(eb_i)
+                if la is not None and lb is not None:
+                    loc_adj[la].append(lb)
+                    loc_adj[lb].append(la)
+            ov_pol = np.zeros(len(m_idx), dtype=np.float64)
+            frontier = []
+            for lk in range(len(m_idx)):
+                if m_ring_id[lk] == 0 and abs(m_pol[lk]) > 0.5:
+                    ov_pol[lk] = float(m_pol[lk])
+                    frontier.append(lk)
+            for _hop in range(5):
+                nxt_frontier = []
+                for lk in frontier:
+                    p_val = ov_pol[lk]
+                    for nb_lk in loc_adj[lk]:
+                        if m_ring_id[nb_lk] < 0 and ov_pol[nb_lk] == 0.0:
+                            if abs(m_co0[nb_lk, 0] - mouth_ctr_w[0]) < mouth_half_w_m * 1.18:
+                                ov_pol[nb_lk] = p_val
+                                nxt_frontier.append(nb_lk)
+                frontier = nxt_frontier
+            build_mouth_key._adj_pol_override = ov_pol
+        ov_p = build_mouth_key._adj_pol_override
+        is_up_skin = np.where(ov_p > 0.5, True, np.where(ov_p < -0.5, False, is_up_skin))
+        is_dn_skin = np.where(ov_p < -0.5, True, np.where(ov_p > 0.5, False, is_dn_skin))
 
-        nose_guard_m = 0.022
+        # CRITICAL (universal): Keep mouth-open lower-lip falloff strictly ABOVE the chin silhouette!
+        # chin_span_m = 0.020 * head_scale (~20mm below mouth) ensures opening aa/oh/happy_closed NEVER elongates or bulges the chin!
+        nose_guard_m = 0.015 * head_scale
         w_up_skin = smoothstep5(1.0 - np.maximum(0.0, dz_from_seam) / nose_guard_m) * wx_cheek
-        chin_span_m = 0.046
+        chin_span_m = 0.020 * head_scale
         w_dn_skin = smoothstep5(1.0 - np.maximum(0.0, -dz_from_seam) / chin_span_m) * wx_cheek
 
         dz_up_s = w_up_skin * up_dz_rim
@@ -1656,6 +1743,11 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
         delta_rep[m_idx, 0] = dx_m
         delta_rep[m_idx, 1] = dy_m
         delta_rep[m_idx, 2] = dz_m
+        # Smooth closed-mouth emotion keys (happy_soft / sad_mouth) across welded mouth vertices so smile/frown curves are butter-smooth
+        if abs(up_lift_mm - dn_drop_mm) < 2.2 * head_scale:
+            m_sm = np.zeros(n_rep, dtype=np.float64)
+            m_sm[m_idx] = 1.0
+            delta_rep = laplacian_smooth_masked_y_rep(delta_rep, m_sm, iters=8, lam=0.50)
         add_head_key_from_rep(kname, delta_rep)
 
         t_delta = np.zeros_like(tongue_co)
@@ -1684,22 +1776,22 @@ def run_in_blender(cfg_path: Path, pass3_blend: Path, out_blend: Path, render_di
     build_mouth_key('ee', up_lift_mm=+2.0, dn_drop_mm=-6.4,  width_scale=1.30, corner_dz_mm=+2.0,
                     pucker_fwd_mm=-0.2, up_arch_pow=0.55, dn_arch_pow=0.66,
                     tongue_dz_mm=-1.4, teeth_dz_mm=-0.2)
-    build_mouth_key('oh', up_lift_mm=+2.2, dn_drop_mm=-9.6,  width_scale=0.76, corner_dz_mm=-0.2,
-                    pucker_fwd_mm=1.6, up_arch_pow=0.68, dn_arch_pow=0.76,
-                    tongue_dz_mm=-2.6, tongue_dy_mm=+0.6, teeth_dz_mm=+0.6)
+    build_mouth_key('oh', up_lift_mm=+3.2, dn_drop_mm=-12.2, width_scale=0.68, corner_dz_mm=-0.4,
+                    pucker_fwd_mm=2.2, up_arch_pow=0.78, dn_arch_pow=0.82,
+                    tongue_dz_mm=-3.0, tongue_dy_mm=+0.8, teeth_dz_mm=+0.8)
 
     # Emotion mouths
-    build_mouth_key('happy_mouth_soft',  up_lift_mm=+0.0, dn_drop_mm=-0.2, width_scale=1.16, corner_dz_mm=+3.0,
-                    up_arch_pow=0.80, dn_arch_pow=0.80)
-    build_mouth_key('happy_mouth_smile', up_lift_mm=+1.8, dn_drop_mm=-7.4, width_scale=1.24, corner_dz_mm=+4.2,
-                    up_arch_pow=0.54, dn_arch_pow=0.68, tongue_dz_mm=-2.0, teeth_dz_mm=-0.1)
-    build_mouth_key('sad_mouth',         up_lift_mm=+0.4, dn_drop_mm=-0.2, width_scale=0.92, corner_dz_mm=-2.8,
+    build_mouth_key('happy_mouth_soft',  up_lift_mm=+0.2, dn_drop_mm=-0.4, width_scale=1.22, corner_dz_mm=+4.4,
+                    up_arch_pow=0.78, dn_arch_pow=0.78)
+    build_mouth_key('happy_mouth_smile', up_lift_mm=+2.0, dn_drop_mm=-8.6, width_scale=1.22, corner_dz_mm=+4.4,
+                    pucker_fwd_mm=-0.8, up_arch_pow=0.54, dn_arch_pow=0.68, tongue_dz_mm=-2.2, teeth_dz_mm=-0.1)
+    build_mouth_key('sad_mouth',         up_lift_mm=+0.8, dn_drop_mm=-0.4, width_scale=0.88, corner_dz_mm=-4.2,
                     up_arch_pow=0.75, dn_arch_pow=0.75)
-    build_mouth_key('angry_mouth',       up_lift_mm=+1.6, dn_drop_mm=-4.4, width_scale=1.08, corner_dz_mm=-3.2,
-                    up_arch_pow=0.65, dn_arch_pow=0.70, tongue_dz_mm=-1.2, teeth_dz_mm=-0.3)
-    build_mouth_key('surprised_mouth',   up_lift_mm=+2.2, dn_drop_mm=-9.0, width_scale=0.72, corner_dz_mm=-0.4,
-                    pucker_fwd_mm=1.4, up_arch_pow=0.68, dn_arch_pow=0.74,
-                    tongue_dz_mm=-2.4, tongue_dy_mm=+0.8, teeth_dz_mm=+0.8)
+    build_mouth_key('angry_mouth',       up_lift_mm=+2.0, dn_drop_mm=-6.2, width_scale=1.10, corner_dz_mm=-4.2,
+                    up_arch_pow=0.62, dn_arch_pow=0.68, tongue_dz_mm=-1.6, teeth_dz_mm=-0.3)
+    build_mouth_key('surprised_mouth',   up_lift_mm=+2.8, dn_drop_mm=-11.2, width_scale=0.78, corner_dz_mm=-0.4,
+                    pucker_fwd_mm=1.6, up_arch_pow=0.66, dn_arch_pow=0.72,
+                    tongue_dz_mm=-2.8, tongue_dy_mm=+0.8, teeth_dz_mm=+0.8)
 
     print("[Pass4] Built watertight 3D jaw-arc mouth visemes & emotions (Head + UpperTeeth + Tongue)")
 

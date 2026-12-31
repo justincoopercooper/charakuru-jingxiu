@@ -10,6 +10,7 @@ What it does:
      into outer coats/skirts.
    - Sets VRM 1.0 `center` anchors (upperChest for back hair, head for side hair & bow tails)
      and graduated root-to-tip stiffness/drag/gravity curves.
+   - Uses a separate short-skirt curve when given a measured waist-to-hem height below 0.32 m.
    - Runs a full 4x4 quaternion world-matrix clearance audit to verify 0 rest-pose penetrations.
 2. Upgrades native VRM 1.0 MToon materials (portable to Three.js, Unity UniVRM, Warudo, VNyan):
    - Procedural 256x256 anime Hair Angel-Ring MatCap + cool Parametric Rim on hair materials.
@@ -18,7 +19,8 @@ What it does:
 3. Optional `--sync-char-dir` to sync the updated VRM directly into a Charakuru 2.0 character dir.
 
 Usage:
-  python scripts/patch_vrm_physics_and_mtoon.py <in.vrm> <out.vrm> [--no-mtoon] [--sync-char-dir <dir>]
+  python scripts/patch_vrm_physics_and_mtoon.py <in.vrm> <out.vrm> [--skirt-length-m METERS]
+    [--no-mtoon] [--sync-char-dir <dir>]
 """
 
 import argparse
@@ -26,6 +28,7 @@ import datetime
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import struct
@@ -33,6 +36,16 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+
+SHORT_SKIRT_MAX_M = 0.32
+
+
+def positive_finite_length(value: str | float) -> float:
+    length = float(value)
+    if not math.isfinite(length) or length <= 0:
+        raise ValueError("skirt length must be finite and greater than zero")
+    return length
 
 
 def make_hair_matcap(size: int = 256) -> bytes:
@@ -188,7 +201,14 @@ def audit_rest_clearances(gltf: dict) -> tuple[int, list[tuple[str, float]]]:
     return pens, report
 
 
-def patch_vrm(src_path: Path, dst_path: Path, apply_mtoon: bool = True) -> bytes:
+def patch_vrm(
+    src_path: Path,
+    dst_path: Path,
+    apply_mtoon: bool = True,
+    skirt_length_m: float | None = None,
+) -> bytes:
+    short_skirt = skirt_length_m is not None and positive_finite_length(skirt_length_m) < SHORT_SKIRT_MAX_M
+
     raw = src_path.read_bytes()
     magic, version, _total_len = struct.unpack("<4sII", raw[:12])
     assert magic == b"glTF" and version == 2, "Not a valid GLB/VRM2 file"
@@ -275,6 +295,9 @@ def patch_vrm(src_path: Path, dst_path: Path, apply_mtoon: bool = True) -> bytes
             ("Skirt_BL", "Skirt_B", "Skirt_BR"): ([0.92, 0.80, 0.66, 0.56], [0.72, 0.70, 0.68, 0.66], [0.18, 0.20, 0.22, 0.22], [0.036, 0.038, 0.040, 0.042]),
         }
 
+        if skirt_length_m is not None:
+            print(f"Skirt profile: {'short' if short_skirt else 'legacy'} ({skirt_length_m:g} m)")
+
         for sp in sb.get("springs", []):
             sname = sp.get("name", "")
             joints = sp.get("joints", [])
@@ -294,12 +317,20 @@ def patch_vrm(src_path: Path, dst_path: Path, apply_mtoon: bool = True) -> bytes
             if not matched:
                 for names, (st, dr, gr, hr) in skirt_curves.items():
                     if sname in names:
-                        for idx, j in enumerate(joints):
-                            k = min(idx, len(st) - 1)
-                            j["stiffness"] = st[k]
-                            j["dragForce"] = dr[k]
-                            j["gravityPower"] = gr[k]
-                            j["hitRadius"] = hr[k]
+                        if short_skirt:
+                            last = max(1, len(joints) - 1)
+                            for idx, j in enumerate(joints):
+                                t = idx / last
+                                j["stiffness"] = 1.65 + (1.15 - 1.65) * t
+                                j["dragForce"] = 0.65
+                                j["gravityPower"] = 0.12 + (0.22 - 0.12) * t
+                        else:
+                            for idx, j in enumerate(joints):
+                                k = min(idx, len(st) - 1)
+                                j["stiffness"] = st[k]
+                                j["dragForce"] = dr[k]
+                                j["gravityPower"] = gr[k]
+                                j["hitRadius"] = hr[k]
                         break
 
     # --- 2. Optional native VRM 1.0 MToon MatCap + Parametric Rim polish ---
@@ -418,8 +449,23 @@ def main() -> None:
     ap.add_argument("dst", type=Path)
     ap.add_argument("--no-mtoon", action="store_true", help="Skip MToon MatCap/Rim polish.")
     ap.add_argument("--sync-char-dir", type=Path, default=None, help="Sync output VRM into a Charakuru character directory.")
+    ap.add_argument(
+        "--skirt-length-m",
+        type=float,
+        help=f"Measured vertical skirt length in meters; values below {SHORT_SKIRT_MAX_M:g} use the short-skirt profile.",
+    )
     args = ap.parse_args()
-    out_bytes = patch_vrm(args.src, args.dst, apply_mtoon=not args.no_mtoon)
+    if args.skirt_length_m is not None:
+        try:
+            positive_finite_length(args.skirt_length_m)
+        except ValueError as exc:
+            ap.error(str(exc))
+    out_bytes = patch_vrm(
+        args.src,
+        args.dst,
+        apply_mtoon=not args.no_mtoon,
+        skirt_length_m=args.skirt_length_m,
+    )
     if args.sync_char_dir:
         sync_charakuru(args.sync_char_dir, args.dst, out_bytes)
 

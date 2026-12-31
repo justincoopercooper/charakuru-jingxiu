@@ -136,8 +136,73 @@ def main():
 
     body.name = cfg.get("output_mesh_name", "Body_Gate2_Toon")
 
+    cal_str = str(cfg.get("calibrated_basecolor", "") or "").strip()
+    tex_path = Path(cal_str).resolve() if cal_str else (out_dir / "body_basecolor_raw.png")
+    if not cal_str or not tex_path.exists():
+        # Auto-extract embedded BaseColor image from imported GLB/blend
+        extracted = out_dir / "body_basecolor_raw.png"
+        src_img = None
+        for m in body.data.materials:
+            if not m or not m.use_nodes:
+                continue
+            for n in m.node_tree.nodes:
+                if n.type == "TEX_IMAGE" and n.image is not None:
+                    if src_img is None or (n.image.size[0] * n.image.size[1] > src_img.size[0] * src_img.size[1]):
+                        src_img = n.image
+        if src_img is None:
+            for im in bpy.data.images:
+                if im.size[0] > 0 and im.size[1] > 0:
+                    if src_img is None or (im.size[0] * im.size[1] > src_img.size[0] * src_img.size[1]):
+                        src_img = im
+        if src_img is None:
+            raise RuntimeError("No calibrated_basecolor provided and no embedded image found in input model.")
+        src_img.filepath_raw = str(extracted)
+        src_img.file_format = "PNG"
+        src_img.save()
+        tex_path = extracted
+        print(f"Auto-extracted BaseColor ({src_img.size[0]}x{src_img.size[1]}) -> {tex_path}")
+    # Optional universal cel texture polish (edge-preserving denoise + crisp white lift + dark-leather detail lift)
+    if bool(cfg.get("polish_texture", True)):
+        import subprocess
+        polished_png = out_dir / (tex_path.stem + "_polished.png")
+        helper = f"""
+import cv2, numpy as np
+from PIL import Image
+arr = np.asarray(Image.open(r"{tex_path}").convert("RGB"), dtype=np.uint8)
+# 1. Gentle edge-preserving bilateral cel denoise (removes Hunyuan grainy ruffle noise while keeping gold trim crisp)
+bgr = arr[:, :, ::-1]
+bgr = cv2.bilateralFilter(bgr, d=7, sigmaColor=24, sigmaSpace=24)
+rgb = bgr[:, :, ::-1].astype(np.float32)
+
+# 2. Lift dingy off-white fabric (blouse, cuffs, socks, ruffles) toward crisp bright anime white
+mx = rgb.max(axis=2)
+mn = rgb.min(axis=2)
+sat = mx - mn
+lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+is_white_fab = (lum > 182.0) & (sat < 26.0)
+w_wf = np.clip((lum - 182.0) / 36.0, 0.0, 1.0) * np.clip((26.0 - sat) / 14.0, 0.0, 1.0) * is_white_fab.astype(np.float32)
+target_w = np.array([250.0, 249.0, 252.0], dtype=np.float32)
+rgb = rgb * (1.0 - 0.55 * w_wf[..., None]) + target_w[None, None, :] * (0.55 * w_wf[..., None])
+
+# 3. Gentle shadow-detail lift on dark boots/ribbons (lum 18..95) so lacing & buckles stay crisp
+is_dark = (lum > 18.0) & (lum < 105.0)
+w_dk = np.clip((105.0 - lum) / 45.0, 0.0, 1.0) * np.clip((lum - 18.0) / 18.0, 0.0, 1.0) * is_dark.astype(np.float32)
+rgb = rgb + w_dk[..., None] * (rgb * 0.18 + 6.0)
+
+# 4. Subtle chromatic vibrancy boost (+8% saturation on non-skin clothing)
+is_skin = (rgb[..., 0] > 175) & (rgb[..., 0] > rgb[..., 1]) & (rgb[..., 1] > rgb[..., 2]) & (rgb[..., 2] > 130) & ((rgb[..., 0] - rgb[..., 2]) < 75)
+is_cloth_color = (~is_skin) & (sat > 28.0) & (lum > 55.0)
+mean_c = rgb.mean(axis=2, keepdims=True)
+rgb = np.where(is_cloth_color[..., None], mean_c + (rgb - mean_c) * 1.08, rgb)
+
+Image.fromarray(np.clip(rgb + 0.5, 0, 255).astype(np.uint8)).save(r"{polished_png}")
+print("POLISH_OK")
+"""
+        res = subprocess.run(["python", "-c", helper], capture_output=True, text=True, check=False)
+        if res.returncode == 0 and polished_png.exists():
+            tex_path = polished_png
+
     # Load calibrated 4K PNG texture
-    tex_path = Path(cfg["calibrated_basecolor"]).resolve()
     base_img = bpy.data.images.load(str(tex_path), check_existing=False)
     base_img.colorspace_settings.name = "sRGB"
     base_img.pack()
@@ -191,14 +256,15 @@ def main():
             p.material_index = 0
     body.data.update()
 
-    # Add clean inverted-hull Toon outline
+    # Add clean inverted-hull Toon outline (proportional to body height, crisp on white fabric, use_rim=False)
     for m in list(body.modifiers):
         if m.type == "SOLIDIFY":
             body.modifiers.remove(m)
     ink = body.modifiers.new("ToonInk", "SOLIDIFY")
-    ink.thickness = float(cfg.get("ink_thickness", 0.0012))
+    ink.thickness = float(cfg.get("ink_thickness", round(0.00155 * h, 5)))
     ink.offset = 1.0
     ink.use_flip_normals = True
+    ink.use_rim = False
     ink.material_offset = 2
     ink.material_offset_rim = 2
 
@@ -206,15 +272,39 @@ def main():
     out_blend.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(out_blend), compress=True)
 
-    # Render 4-view + 1:1 chest & hand detail QA
+    # Render 4-view + 1:1 chest & hand detail QA on clean bright studio background with directional anime key light
     scene = bpy.context.scene
+    if not scene.world:
+        scene.world = bpy.data.worlds.new("Gate2World")
+    scene.world.use_nodes = True
+    bg = scene.world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs[0].default_value = (0.94, 0.95, 0.97, 1.0)
+        bg.inputs[1].default_value = 1.0
+
+    # Add canonical front-top anime key SUN light so Diffuse->ShaderToRGB triggers crisp #FFFFFF bright pass-through!
+    if not any(o.type == "LIGHT" for o in bpy.data.objects):
+        ld = bpy.data.lights.new("Gate2KeySun", type="SUN")
+        ld.energy = 2.8
+        lo = bpy.data.objects.new("Gate2KeySun", ld)
+        bpy.context.collection.objects.link(lo)
+        lo.rotation_euler = (math.radians(38.0), math.radians(-18.0), math.radians(18.0))
+
     cam = bpy.data.objects.new("Gate2QACam", bpy.data.cameras.new("Gate2QACam"))
     bpy.context.collection.objects.link(cam)
     mid_z = 0.5 * (z_min + z_max)
-    render_ortho(scene, cam, out_dir / "gate2_front.png", (0.0, -3.0, mid_z), (0.0, 0.0, mid_z), h * 1.15, 1200)
-    render_ortho(scene, cam, out_dir / "gate2_back.png", (0.0, 3.0, mid_z), (0.0, 0.0, mid_z), h * 1.15, 1200)
-    render_ortho(scene, cam, out_dir / "gate2_side.png", (3.0, 0.0, mid_z), (0.0, 0.0, mid_z), h * 1.15, 1200)
-    render_ortho(scene, cam, out_dir / "gate2_hand_1to1.png", (hand_x_thresh + 0.08, -1.5, z_min + 0.85 * h), (hand_x_thresh + 0.08, 0.0, z_min + 0.85 * h), 0.24, 768)
+
+    # Auto-detect exact right-hand (+X) world centroid for universal 1:1 hand framing
+    hand_pts = [mw @ v.co for v in body.data.vertices if (mw @ v.co).x > hand_x_thresh and (mw @ v.co).z > z_min + 0.50 * h]
+    if hand_pts:
+        h_ctr = sum(hand_pts, Vector((0, 0, 0))) / len(hand_pts)
+    else:
+        h_ctr = Vector((hand_x_thresh + 0.05, 0.0, z_min + 0.72 * h))
+
+    render_ortho(scene, cam, out_dir / "gate2_front.png", (0.0, -3.0, mid_z), (0.0, 0.0, mid_z), h * 1.12, 1200)
+    render_ortho(scene, cam, out_dir / "gate2_back.png", (0.0, 3.0, mid_z), (0.0, 0.0, mid_z), h * 1.12, 1200)
+    render_ortho(scene, cam, out_dir / "gate2_side.png", (3.0, 0.0, mid_z), (0.0, 0.0, mid_z), h * 1.12, 1200)
+    render_ortho(scene, cam, out_dir / "gate2_hand_1to1.png", (h_ctr.x, h_ctr.y - 1.5, h_ctr.z), (h_ctr.x, h_ctr.y, h_ctr.z), 0.20, 768)
     print(f"GATE2_BODY_TOON_OK blend={out_blend} skin_faces={skin_faces} skin_tint={[round(x,3) for x in skin_tint]}")
 
 
