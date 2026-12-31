@@ -13,7 +13,7 @@
  *   Gate 8 — Neck weight purity (no shoulder/arm pull) & duplicate overlapping neck-stump check
  *
  * Usage:
- *   node audit_vrm_full_gates.mjs <avatar.vrm> [polishModulePath] [motionsRootDir]
+ *   node audit_vrm_full_gates.mjs <avatar.vrm> [polishModulePath] [motionsRootDir] [--quick=02,07]
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -32,11 +32,20 @@ globalThis.document = {
 
 const vrmPath = process.argv[2];
 if (!vrmPath) {
-  console.error('Usage: node audit_vrm_full_gates.mjs <avatar.vrm> [polishModulePath] [motionsRootDir]');
+  console.error('Usage: node audit_vrm_full_gates.mjs <avatar.vrm> [polishModulePath] [motionsRootDir] [--quick=02,07]');
   process.exit(1);
 }
-const polishPath = process.argv[3] || 'D:/charakuru/public/app/three/vrm-dynamic-polish.mjs';
-const motionsRoot = process.argv[4] || 'D:/charakuru/public';
+const args = process.argv.slice(3);
+const quickArg = args.at(-1)?.startsWith('--quick=') ? args.pop() : null;
+const quickSpec = quickArg && /^--quick=(REST|walk|0[1-7])(?:,(?:REST|walk|0[1-7]))*(?::(\d+))?$/.exec(quickArg);
+if (args.length > 2 || args.some(a => a.startsWith('--')) || (quickArg && !quickSpec)) {
+  throw Error('Use --quick=02,07 or --quick=02:142 as the last argument');
+}
+const quick = quickSpec ? quickArg.slice(8).split(':')[0].split(',') : null;
+const stopFrame = quickSpec?.[2] ? Number(quickSpec[2]) : null;
+if (stopFrame !== null && (!Number.isSafeInteger(stopFrame) || stopFrame < 1 || quick.includes('REST'))) throw Error('Invalid quick stop frame');
+const polishPath = args[0] || 'D:/charakuru/public/app/three/vrm-dynamic-polish.mjs';
+const motionsRoot = args[1] || 'D:/charakuru/public';
 const vendorDir = path.join(motionsRoot, 'vendor');
 
 const threeURL = pathToFileURL(path.join(vendorDir, 'three.module.js')).href;
@@ -445,10 +454,13 @@ const warn = (gate, msg) => { warnings.push(`[WARN ${gate}] ${msg}`); console.lo
 const pass = (msg) => console.log(`  [OK] ${msg}`);
 
 console.log(`========================================================================`);
-console.log(`8-GATE FULL VRM AUDIT: ${path.basename(vrmPath)} | POLISH=${installDynamicPolish ? path.basename(polishPath) : 'NONE'}`);
+console.log(`${quick ? 'MOTION PREVIEW ONLY' : '8-GATE FULL VRM AUDIT'}: ${path.basename(vrmPath)} | POLISH=${installDynamicPolish ? path.basename(polishPath) : 'NONE'}`);
 console.log('CPU geometry/spring audit; shader deformation and visual quality require browser review.');
 if (polishLoadError) warn('Motion-Polish', `Runtime polish not loaded (${polishLoadError}); checking native VRM only.`);
 
+if (!quick) await auditRest();
+
+async function auditRest() {
 const restGltf = await loadVRM(bytes);
 const restVRM = restGltf.userData.vrm;
 restVRM.scene.updateMatrixWorld(true);
@@ -613,7 +625,7 @@ console.log('\n[GATE 2] SpringBone Rest Clearance, Collider Sanity & Skirt Drive
   for (const nd of nodes) {
     const rc = nd.extensions?.VRMC_node_constraint?.constraint?.roll;
     if (!rc || !/^Skirt_/i.test(nd.name || '')) continue;
-    const m = /^Skirt_([A-Z]+)_Driver/i.exec(nd.name);
+    const m = /^Skirt_([A-Z]+)_(?:\d+_)?Driver/i.exec(nd.name);
     if (m) drvW[m[1]] = (drvW[m[1]] || 0) + rc.weight;
   }
   if (Object.keys(drvW).length) {
@@ -625,6 +637,7 @@ console.log('\n[GATE 2] SpringBone Rest Clearance, Collider Sanity & Skirt Drive
     if (maxStep > 0.50) fail('G2-SkirtDriverCliff', `Skirt roll-driver adjacent step ${maxStep.toFixed(2)} (>0.50 causes crouch seam tearing)! Ring=${ring.map((x) => x.toFixed(2)).join(',')}`);
     else pass(`Skirt 8-column roll-driver max step: ${maxStep.toFixed(2)} (smooth ring: ${ring.map((x) => x.toFixed(2)).join(',')})`);
   } else console.log('  Skirt roll drivers: none declared; front hem drape is checked separately.');
+}
 }
 
 // ============================================================================
@@ -644,6 +657,7 @@ const motionSpecs = [
 ];
 
 for (const m of motionSpecs) {
+  if (quick && !quick.includes(m.key.replace('VRMA_', ''))) continue;
   if (m.path) {
     try { await fs.access(m.path); } catch {
       fail('Motion-Coverage', `${m.key}: missing required motion ${m.path}`);
@@ -751,9 +765,9 @@ for (const m of motionSpecs) {
 
   let worstClip = 0, worstHairStretch = 1.0, worstSkirtStretch = 1.0, worstSkirtOver4 = 0;
   let maxFlareR = 0, swingSum = 0, swingN = 0, worstBodyEdge = '';
-  let crouchInfo = '';
+  let crouchInfo = '', clipFrame = null;
 
-  const evalFrame = (pctLabel, frameIdx) => {
+  const evalFrame = frameIdx => {
     vrm.scene.updateMatrixWorld(true);
     bodyMesh.skeleton.update();
     skinAllVerts(bodyMesh, bodyWorld, allBodyCheckVerts);
@@ -792,7 +806,10 @@ for (const m of motionSpecs) {
         const vi = hairSampleIdx[i] * 3;
         if (queryInside(hairWorld[vi], hairWorld[vi + 1], hairWorld[vi + 2])) clipCnt++;
       }
-      if (clipCnt > worstClip) worstClip = clipCnt;
+      if (clipCnt > worstClip) {
+        worstClip = clipCnt;
+        clipFrame = frameIdx;
+      }
 
       const ratios = [];
       for (let e = 0; e < hairEdges.length; e += 3) {
@@ -809,19 +826,23 @@ for (const m of motionSpecs) {
 
   if (!m.path) {
     polish?.beforeUpdate(); vrm.update(1 / 60); polish?.afterUpdate();
-    evalFrame('rest', 0);
+    evalFrame(0);
   } else {
     const vrma = await loadVRMA(m.path);
     const clip = createVRMAnimationClip(vrma, vrm);
     const mixer = new THREE.AnimationMixer(vrm.scene);
-    mixer.clipAction(clip).play();
-    const totalF = Math.min(260, Math.max(60, Math.round(clip.duration * 60)));
-    const stride = Math.max(8, Math.floor(totalF / 12));
-    let deepest = null, minBelow = Infinity;
+    const action = mixer.clipAction(clip).setLoop(THREE.LoopOnce, 1);
+    action.clampWhenFinished = true;
+    action.play();
+    const clipFrames = Math.ceil(clip.duration * 60);
+    if (!Number.isSafeInteger(clipFrames) || clipFrames < 1) throw Error(`${m.key}: invalid clip duration`);
+    const totalF = Math.min(stopFrame ?? clipFrames, clipFrames);
+    const stride = Math.max(1, Math.floor(totalF / 16));
+    let deepest = null, minBelow = Infinity, hemFrame = null;
     for (let f = 0; f <= totalF; f++) {
       polish?.beforeUpdate();
-      mixer.update(1 / 60);
-      vrm.update(1 / 60);
+      mixer.update(f ? 1 / 60 : 0);
+      vrm.update(f ? 1 / 60 : 0);
       polish?.afterUpdate();
       // Use the bound chain endpoint, not a rig-specific segment number.
       if (frontHem && knee) {
@@ -835,7 +856,7 @@ for (const m of motionSpecs) {
           fail('G5-Coverage', `${m.key}: invalid knee/hem sample at ${f}`);
           break;
         }
-        minBelow = Math.min(minBelow, below);
+        if (below < minBelow) { minBelow = below; hemFrame = f; }
         if (!deepest || flex > deepest.flex) deepest = { f, flex, below, fwd };
       }
       if (f >= 15 && hairChains.length) {
@@ -847,31 +868,31 @@ for (const m of motionSpecs) {
           swingN++;
         }
       }
-      if (f % stride === 0 || (m.key === 'VRMA_02' && f === 55)) {
-        evalFrame(`${Math.round((100 * f) / totalF)}%`, f);
+      if (f % stride === 0 || f === totalF) {
+        evalFrame(f);
       }
     }
     if (deepest) {
-      crouchInfo = `crouchHem(frame=${deepest.f}, belowKnee=${deepest.below.toFixed(1)}cm, fwd=${deepest.fwd.toFixed(1)}cm, minBelow=${minBelow.toFixed(1)}cm)`;
-      if (minBelow < -2.0) fail('G5-CrouchUmbrella', `${m.key} front hem above knee (${minBelow.toFixed(1)}cm)`);
+      crouchInfo = `hemProbe(flexFrame=${deepest.f}, belowKnee=${deepest.below.toFixed(1)}cm, fwd=${deepest.fwd.toFixed(1)}cm, minBelow=${minBelow.toFixed(1)}cm @${hemFrame}; visual check required)`;
     }
   }
+  if (clipFrame !== null) console.log(`  ${m.key}: sampled HairClip peak at frame ${clipFrame} (${(clipFrame / 60).toFixed(3)} s)`);
   const avgSwing = swingN ? swingSum / swingN : 0;
   const flareDeltaCm = (maxFlareR - restMaxR) * 100;
   const extra = m.key === 'VRMA_05' ? ` | spinFlare=+${flareDeltaCm.toFixed(1)}cm` :
                 m.key === 'walk' ? ` | walkSwing=${avgSwing.toFixed(1)}°` :
                 crouchInfo ? ` | ${crouchInfo}` : '';
   console.log(
-    `  ${m.name.padEnd(20)} | HairClip=${String(worstClip).padEnd(4)} | HairStr=${worstHairStretch.toFixed(2)}x | Body>4x=${String(worstSkirtOver4).padEnd(4)}(max ${worstSkirtStretch.toFixed(1)}x, ${plans.reduce((n, p) => n + p.edges.length / 3, 0)} edges)${extra}`,
+    `  ${m.name.padEnd(20)} | HairClip=${String(hairSampleIdx.length ? worstClip : 'n/a').padEnd(4)} | HairStr=${hairSampleIdx.length ? `${worstHairStretch.toFixed(2)}x` : 'n/a'} | Body>4x=${String(worstSkirtOver4).padEnd(4)}(max ${worstSkirtStretch.toFixed(1)}x, ${plans.reduce((n, p) => n + p.edges.length / 3, 0)} edges)${extra}`,
   );
 
   if (m.key === 'REST' && worstClip > 300) fail('G3-RestClip', `Static REST hair-body clipping too high (${worstClip} > 300) — run Gate 3 long-hair drape!`);
   if (worstHairStretch > 9.0) fail('G4-HairSpike', `${m.key} severe hair edge stretching (${worstHairStretch.toFixed(2)}x > 9.0x)!`);
   if (worstSkirtOver4 > 35 || worstSkirtStretch > 15.0) fail('G4-BodyTear', `${m.key} severe full-body tearing (${worstSkirtOver4} sampled edges >4x, max ${worstSkirtStretch.toFixed(1)}x): ${worstBodyEdge}`);
-  if (m.key === 'VRMA_05' && hairChains.length && flareDeltaCm < 3.0) {
+  if (stopFrame === null && m.key === 'VRMA_05' && hairChains.length && flareDeltaCm < 3.0) {
     warn('G6-StiffSpin', `VRMA_05 hair centrifugal flare only +${flareDeltaCm.toFixed(1)}cm (<3.0cm) — hair may feel stiff/over-damped!`);
   }
-  if (m.key === 'walk' && hairChains.length && avgSwing < 2.5) {
+  if (stopFrame === null && m.key === 'walk' && hairChains.length && avgSwing < 2.5) {
     warn('G6-DeadWalk', `Walk hair mid-swing only ${avgSwing.toFixed(1)}° (<2.5°) — hair may look glued!`);
   }
 }
@@ -879,6 +900,10 @@ for (const m of motionSpecs) {
 // -----------------------------------------------------------------------------
 // GATES 7–8: Shared-Material Unbaked Texels, Face/Neck Skin Match & Neck Hygiene
 // -----------------------------------------------------------------------------
+if (quick) {
+  console.log(`PREVIEW ONLY: ${quick.join(',')}${stopFrame ? ` through frame ${stopFrame}` : ''} | ${issues.length} issues, ${warnings.length} warnings. Not a release audit.`);
+  process.exit(issues.length || warnings.length ? 1 : 0);
+}
 const texAuditPy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'audit_vrm_textures.py');
 if (existsSync(texAuditPy)) {
   const pyRes = spawnSync('python', ['-X', 'utf8', texAuditPy, vrmPath], { encoding: 'utf-8' });

@@ -9,10 +9,11 @@ import { pipeline } from 'node:stream/promises';
 
 const FPS = 60;
 const [input, output, ...args] = process.argv.slice(2);
+const focus = args.length === 1 && /^--focus=(walk|0[1-7]):(\d+(?:,\d+)*)$/.exec(args[0]);
 const captureModes = ['--diagnose-rest', '--verify-expressions', '--expressions-only'];
-if (!input || !output || args.some(arg => !['--board-only', '--motion-board', ...captureModes].includes(arg))
+if (!input || !output || (!focus && args.some(arg => !['--board-only', '--motion-board', ...captureModes].includes(arg)))
   || args.filter(arg => captureModes.includes(arg)).length > 1) {
-  console.error('Usage: node capture_charakuru_stage.mjs <avatar.vrm> <output-dir> [--diagnose-rest | --verify-expressions | --expressions-only]');
+  console.error('Usage: node capture_charakuru_stage.mjs <avatar.vrm> <output-dir> [--focus=02:106,142 | --diagnose-rest | --verify-expressions | --expressions-only]');
   process.exit(1);
 }
 const diagnoseRest = args.includes('--diagnose-rest');
@@ -77,7 +78,7 @@ const report = {
   input: { path: avatar, bytes: fileStats.size, modifiedAt: fileStats.mtime.toISOString() },
   charakuruPublic: publicDir,
   fps: FPS,
-  mode: expressionsOnly ? 'expression-regression-only' : diagnoseRest ? 'isolated-rest-diagnostics' : 'standard-stage-smoke',
+  mode: focus ? 'motion-preview-only' : expressionsOnly ? 'expression-regression-only' : diagnoseRest ? 'isolated-rest-diagnostics' : 'standard-stage-smoke',
   runtime: null,
   browserWarnings: warnings,
   browserErrors: errors,
@@ -166,6 +167,9 @@ try {
       } else if (region === 'crown') {
         focus.copy(stage.faceCenter()).add(V(0, 0.025 * height, -0.035 * height));
         span = height * 0.37;
+      } else if (region === 'shoulder') {
+        focus.copy(point('neck'));
+        span = height * 0.46;
       } else if (region === 'skirt') {
         focus.copy(point('leftLowerLeg')).add(point('rightLowerLeg')).multiplyScalar(0.5);
         focus.lerp(point('hips'), 0.57);
@@ -320,7 +324,7 @@ try {
         }
         return { shots, report };
       },
-      async motion(id) {
+      async motion(id, selected = null) {
         const url = id === 'walk' ? '/elyth_base_walk_v1.vrma' : PACK_MOTIONS.find(item => item.id.endsWith(id))?.url;
         if (!url) throw new Error(`Unknown motion ${id}`);
         const action = id === 'walk' ? rig.action : await motionClip(rig, url);
@@ -342,6 +346,20 @@ try {
           step(0);
         };
         begin();
+        if (selected) {
+          if (selected.some(i => i > frames)) throw new Error(`Requested frame outside 0..${frames}`);
+          const shots = [];
+          // Keep spring history and gaze identical to regular playback; only draw requested frames.
+          for (let i = 0; i <= Math.max(...selected); i++) {
+            if (i) step();
+            if (!selected.includes(i)) continue;
+            const at = { frame: i, seconds: action.time };
+            shots.push(capture(`${prefix}-${i}-back`, [0.62, 0.07, -0.79], 'shoulder', at));
+            shots.push(capture(`${prefix}-${i}-skirt`, frontThreeQuarter, 'skirt', at));
+            frameCamera(front, 'moving');
+          }
+          return { shots, duration, frames };
+        }
         const rows = [];
         const hips = getBone('hips');
         const hipQ0 = hips.getWorldQuaternion(new THREE.Quaternion());
@@ -392,7 +410,7 @@ try {
         };
       },
       async board(shots, title) {
-        const cols = 5, w = 310, h = 353, gutter = 10, header = 66;
+        const cols = shots[0].region === 'shoulder' ? 2 : 5, w = 310, h = 353, gutter = 10, header = 66;
         const canvas = document.createElement('canvas');
         canvas.width = cols * (w + gutter) + gutter;
         canvas.height = header + Math.ceil(shots.length / cols) * (h + gutter) + gutter;
@@ -432,7 +450,13 @@ try {
   }, FPS) };
 
   let shots;
-  if (expressionsOnly) {
+  if (focus) {
+    const selected = [...new Set(focus[2].split(',').map(Number))];
+    const preview = await page.evaluate(([id, frames]) => window.qa.motion(id, frames), [focus[1], selected]);
+    shots = preview.shots;
+    report.preview = { id: focus[1], selected, frames: preview.frames, duration: preview.duration };
+    report.runtime.motionPlayback = 'partial preview, not a complete cycle';
+  } else if (expressionsOnly) {
     shots = [];
   } else if (diagnoseRest) {
     const diagnostic = await page.evaluate(() => window.qa.diagnoseRest());
@@ -460,8 +484,9 @@ try {
     report.captures.push(shot);
   }
   if (shots.length) {
-    const board = await page.evaluate(({ shots, title }) => window.qa.board(shots, title), { shots, title: path.basename(avatar) });
-    await fs.writeFile(path.join(out, 'stage-qa-board.png'), Buffer.from(board, 'base64'));
+    const title = (focus ? 'Preview: ' : '') + path.basename(avatar);
+    const board = await page.evaluate(({ shots, title }) => window.qa.board(shots, title), { shots, title });
+    await fs.writeFile(path.join(out, focus ? 'motion-preview.png' : 'stage-qa-board.png'), Buffer.from(board, 'base64'));
   }
   for (const shot of report.captures) {
     if (shot.covered < 500) errors.push(`Blank or nearly blank capture: ${shot.name}`);
@@ -486,7 +511,7 @@ try {
 }
 
 await fs.mkdir(out, { recursive: true });
-await fs.writeFile(path.join(out, 'stage-qa.json'), JSON.stringify(report, null, 2) + '\n');
+await fs.writeFile(path.join(out, focus ? 'motion-preview.json' : 'stage-qa.json'), JSON.stringify(report, null, 2) + '\n');
 if (!report.runtimeSmokePassed) {
   console.error(errors.join('\n'));
   process.exitCode = 1;

@@ -12,6 +12,29 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 
 
 class AuditReportTest(unittest.TestCase):
+    def test_preview_exit_never_reports_release_pass(self):
+        src = (SCRIPTS / 'audit_vrm_full_gates.mjs').read_text(encoding='utf-8')
+        tail = src[src.index('// GATES 7–8:'):]
+        for issues, warnings, expected in [([], [], 0), ([], ['review'], 1)]:
+            harness = ('const quick=["02"], stopFrame=142;'
+                       f'const issues={json.dumps(issues)}, warnings={json.dumps(warnings)};')
+            p = subprocess.run(['node', '--input-type=module', '-e', harness + tail],
+                               capture_output=True, text=True, encoding='utf-8')
+            self.assertEqual(p.returncode, expected, p.stderr)
+            self.assertIn('PREVIEW ONLY: 02 through frame 142', p.stdout)
+            self.assertNotIn('ALL 8', p.stdout)
+
+    def test_invalid_preview_args_are_rejected_before_asset_lookup(self):
+        audit = SCRIPTS / 'audit_vrm_full_gates.mjs'
+        stage = SCRIPTS / 'capture_charakuru_stage.mjs'
+        for args, message in [([audit, 'missing.vrm', '--quick=99'], 'Use --quick'),
+                              ([stage, 'missing.vrm', 'out', '--focus=02:35', '--verify-expressions'], 'Usage:')]:
+            with self.subTest(args=args):
+                p = subprocess.run(['node', *map(str, args)], capture_output=True, text=True, encoding='utf-8')
+                self.assertEqual(p.returncode, 1)
+                self.assertIn(message, p.stderr)
+                self.assertNotIn('ENOENT', p.stderr)
+
     def test_gate_exit_blocks_missing_duplicate_reports_and_warnings(self):
         src = (SCRIPTS / 'audit_vrm_full_gates.mjs').read_text(encoding='utf-8')
         marker = '__G78_JSON__:'
