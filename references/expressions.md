@@ -1,6 +1,6 @@
 # Pass 3 & Pass 4：局部开窗、3D 表情与 `<100 MB` 头部封箱
 
-前置条件：中性头模已完成全视角高还原并锁版；以下操作均在独立的 `motion/` 副本中执行，保留中性母版只读。
+顺序：头部造型与底图已校正 → 在中性工作副本执行 Pass 3 → 按[中性门禁](neutral-gate.md)实拍并锁定 Neutral → 仅在独立 `motion/` 副本执行 Pass 4，保留中性母版只读。
 
 ## 一、Pass 3：8K 无刘海开窗 + 连贯超分原发丝（`scripts/pass3_open_topology.py`）
 
