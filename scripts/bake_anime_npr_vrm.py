@@ -22,8 +22,10 @@ or SpringBone physics parameter:
   5. Losslessly compacts unused/replaced image `bufferViews` while preserving
      all meshopt / sparse / accessor / extension bufferView references intact.
 
-Usage:
-  python bake_anime_npr_vrm.py --in Final.vrm --out Final-NPR.vrm [--sdf face_sdf_dual_16bit.png]
+Production usage (steps 3-5 above are compatibility mode only):
+  python bake_anime_npr_vrm.py --in Final.vrm --out Final-NPR.vrm --pack-only --sdf face_sdf_dual_16bit.png
+  Add --body-mask only for a reviewed semantic RGB PNG. Without it, pack-only
+  does not infer fabric or metal from BaseColor, and does not edit materials.
 """
 
 import argparse
@@ -223,7 +225,8 @@ def enhance_inner_face_mouth(im_face):
 
 
 def load_glb(path):
-    raw = open(path, "rb").read()
+    with open(path, "rb") as f:
+        raw = f.read()
     magic, version, _ = struct.unpack("<III", raw[:12])
     assert magic == 0x46546C67 and version == 2, f"Not a valid GLB/VRM 2.0 file: {path}"
     jlen, _ = struct.unpack("<II", raw[12:20])
@@ -417,12 +420,16 @@ def main():
     ap.add_argument("--in", dest="src", required=True, help="Input VRM 1.0 path")
     ap.add_argument("--out", dest="dst", required=True, help="Output NPR VRM 1.0 path")
     ap.add_argument("--sdf", default="", help="Optional baked Face SDF PNG (16-bit or 8-bit dual-channel RGB)")
+    ap.add_argument("--pack-only", action="store_true", help="Append NPR data without editing existing materials, images or mesh data")
+    ap.add_argument("--body-mask", help="Reviewed semantic RGB PNG for --pack-only; omitted when unconfirmed")
     ap.add_argument("--mask-size", type=int, default=1024, help="Resolution for Body/Hair NPR masks (default 1024)")
     ap.add_argument("--normal-smooth", type=float, default=0.65, help="Face spherical normal blend (0..1, default 0.65)")
     ap.add_argument("--no-mouth-refine", action="store_true", help="Skip subtle InnerFace mouth line refinement")
     ap.add_argument("--no-iris-enhance", action="store_true", help="Skip non-destructive iris/sclera clarity boost")
     ap.add_argument("--verify", action="store_true", help="Run full zero-loss precision verification after writing")
     args = ap.parse_args()
+    if args.body_mask and not args.pack_only:
+        ap.error("--body-mask requires --pack-only")
 
     g, bin_buf = load_glb(args.src)
 
@@ -479,6 +486,11 @@ def main():
     extras = g.setdefault("extras", {})
 
     # 1. Embed Face SDF if provided
+    if args.pack_only:
+        extras.pop("animeFaceSdf", None)
+        extras.pop("animeNprMasks", None)
+        if args.sdf and (not os.path.isfile(args.sdf) or face_mat_idx is None):
+            ap.error("--sdf requires a readable file and a face material")
     if args.sdf and os.path.isfile(args.sdf) and face_mat_idx is not None:
         sdf_u8 = read_png_any_rgb(args.sdf)
         sdf_bytes = encode_png_bytes(sdf_u8)
@@ -492,9 +504,19 @@ def main():
         }
         print(f"  Embedded Face SDF ({sdf_u8.shape[1]}x{sdf_u8.shape[0]}, {len(sdf_bytes)/1024:.1f} KB)")
 
-    # 2. Auto-extract Body & Hair NPR masks (compact JPEG Q90 keeps size lean with zero visual loss)
+    # 2. Embed confirmed body semantics and derive a candidate hair-strand mask.
     npr_masks_meta = {"version": 1}
-    if body_img_idx is not None:
+    if args.body_mask:
+        if body_img_idx is None:
+            ap.error("--body-mask requires a body material with a base texture")
+        with open(args.body_mask, "rb") as f:
+            bm_bytes = f.read()
+        with Image.open(io.BytesIO(bm_bytes)) as mask:
+            if mask.format != "PNG" or mask.mode != "RGB":
+                ap.error("--body-mask must be an RGB PNG")
+            mask.verify()
+        npr_masks_meta["bodyMaskImageIndex"] = append_image("AnimeBodyNPR_Mask", bm_bytes)
+    elif not args.pack_only and body_img_idx is not None:
         bm_u8 = build_body_npr_mask(read_gltf_image(body_img_idx), size=args.mask_size)
         bm_buf = io.BytesIO()
         Image.fromarray(bm_u8).save(bm_buf, format="JPEG", quality=90, subsampling=0)
@@ -510,6 +532,13 @@ def main():
         print(f"  Embedded Hair Strand Mask ({len(hm_bytes)/1024:.1f} KB JPEG)")
     if len(npr_masks_meta) > 1:
         extras["animeNprMasks"] = npr_masks_meta
+
+    if args.pack_only:
+        os.makedirs(os.path.dirname(os.path.abspath(args.dst)), exist_ok=True)
+        save_glb(args.dst, g, bin_buf)
+        if args.verify:
+            verify_zero_loss(args.src, args.dst)
+        return
 
     # 3. Non-destructive iris/sclera clarity + optional mouth line refinement (preserving exact original resolution!)
     if not args.no_iris_enhance:

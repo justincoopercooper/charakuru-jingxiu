@@ -8,7 +8,7 @@ studio directional Toon shading + color-temperature-aware chromatic shadows) int
 Key guarantees:
   - 100% character-agnostic (auto-discovers Body and Hair meshes/materials,
     auto-detects warm vs cool palette from textures, zero hardcoded coordinates).
-  - Never touches Face8K / eye / mouth materials (preserves 8K facial fidelity).
+  - Leaves Face8K / eye / mouth materials alone; verify embedded dimensions separately.
   - Uses UV-safe margin=8px and Standard color management (never AgX washout).
 
 Usage:
@@ -36,41 +36,46 @@ def parse_args():
     ap.add_argument("--samples", type=int, default=24)
     ap.add_argument("--palette", choices=["auto", "warm", "cool"], default="auto")
     ap.add_argument("--ao-dist", type=float, default=0.14)
-    ap.add_argument("--uv-masks", dest="uv_masks", default="", help="Optional JSON from clean_head_body_seam.py for 1:1 UV-masked Face8K skin match")
+    ap.add_argument("--uv-masks", dest="uv_masks", default="", help="Reviewed UV triangles and skin_rgb_linear (see references/palette.md)")
     ap.add_argument("--no-hide-others", action="store_true", help="Do not isolate target object during Cycles AO bake")
     return ap.parse_args(argv)
 
 
-def _rasterize_tris_np(tri_list, W, H, pad_px=3):
+def _rasterize_tris_np(tri_list, W, H):
+    """Sample texel centers in Blender UV space, without crossing island margins."""
     mask = np.zeros((H, W), dtype=bool)
     for tri in tri_list:
-        (u0, v0), (u1, v1), (u2, v2) = tri
-        xs = [u0 * W, u1 * W, u2 * W]
-        ys = [v0 * H, v1 * H, v2 * H]
-        x0 = max(0, int(np.floor(min(xs))) - pad_px)
-        x1 = min(W - 1, int(np.ceil(max(xs))) + pad_px)
-        y0 = max(0, int(np.floor(min(ys))) - pad_px)
-        y1 = min(H - 1, int(np.ceil(max(ys))) + pad_px)
-        if x1 >= x0 and y1 >= y0:
-            mask[y0:y1 + 1, x0:x1 + 1] = True
+        xy = np.asarray(tri, dtype=np.float64) * (W, H) - .5
+        if xy.shape != (3, 2) or not np.isfinite(xy).all():
+            raise ValueError('Invalid UV triangle')
+        (ax, ay), (bx, by) = xy[1:] - xy[0]
+        det = ax * by - ay * bx
+        if abs(det) < 1e-10:
+            continue
+        l, b = np.maximum(0, np.ceil(xy.min(0)).astype(int))
+        r, t = np.minimum((W, H), np.floor(xy.max(0)).astype(int) + 1)
+        if r <= l or t <= b:
+            continue
+        dx = np.arange(l, r) - xy[0, 0]
+        for start in range(b, t, 256):
+            stop = min(start + 256, t)
+            dy = np.arange(start, stop)[:, None] - xy[0, 1]
+            a = (dx * by - dy * bx) / det
+            c = (dy * ax - dx * ay) / det
+            mask[start:stop, l:r] |= (a >= -1e-9) & (c >= -1e-9) & (a + c <= 1 + 1e-9)
     return mask
 
 
-def _sample_face8k_skin_rgb():
-    """Sample lit Face8K skin median RGB (0..1) directly from the blend file."""
-    for mat in bpy.data.materials:
-        if not mat or "face" not in mat.name.lower() or "ea_card" in mat.name.lower():
-            continue
-        img = find_base_image(mat)
-        if not img or img.size[0] == 0:
-            continue
-        w, h = img.size[0], img.size[1]
-        arr = np.asarray(img.pixels[:], dtype=np.float32).reshape((h, w, 4))[..., :3]
-        sub = arr[::max(1, h // 128), ::max(1, w // 128), :].reshape(-1, 3)
-        m = (sub[:, 0] > 0.72) & (sub[:, 1] > 0.58) & (sub[:, 2] > 0.50) & ((sub[:, 0] - sub[:, 2]) < 0.28)
-        if m.sum() > 30:
-            return np.percentile(sub[m], 75, axis=0).astype(np.float32)
-    return None
+def reviewed_anchor(data):
+    if data.get('skin_reviewed') is not True:
+        raise ValueError('Unreviewed UV mask: confirm skin and protected surfaces before baking')
+    rgb = np.asarray(data.get('skin_rgb_linear'), dtype=np.float32)
+    if rgb.shape != (3,) or not np.all((0 <= rgb) & (rgb <= 1)):
+        raise ValueError('Expected skin_rgb_linear: three finite linear values in [0,1]')
+    for role, fields in [('body', ('neck_tris', 'hand_tris')), ('hair', ('chin_skin_tris',))]:
+        if any(data.get(key) for key in fields) and not isinstance(data.get(role + '_protected_tris'), list):
+            raise ValueError(f'Missing {role}_protected_tris')
+    return rgb
 
 
 def _postprocess_baked_image(bake_img, src_img, role, masks_data=None, face_skin_rgb=None):
@@ -103,32 +108,30 @@ def _postprocess_baked_image(bake_img, src_img, role, masks_data=None, face_skin
             rgb[unbaked] = np.clip(src_rgb[unbaked] * ratio[None, :], 0.0, 1.0)
             print(f"  [{role}] Recovered {n_rec} unbaked black pixels from source texture (ratio={ratio.round(3).tolist()})")
 
-    # 2. Exact UV-masked 1:1 Face8K skin unification (zero fragile R-B thresholds!)
-    if masks_data and face_skin_rgb is not None:
+    # Only reviewed skin faces can be recolored. Protected islands win overlaps.
+    if masks_data and masks_data.get('skin_reviewed') is True and face_skin_rgb is not None:
+        protected = _rasterize_tris_np(masks_data.get(role + '_protected_tris', []), w, h)
         if role == "body":
             for key, ao_min in (("neck_tris", 0.90), ("hand_tris", 0.90)):
                 tris = masks_data.get(key) or []
                 if not tris:
                     continue
-                m = _rasterize_tris_np(tris, w, h, pad_px=4)
-                valid = m & (rgb.mean(axis=2) > 0.16)
+                valid = _rasterize_tris_np(tris, w, h) & ~protected
                 if valid.sum() > 30:
                     px = rgb[valid]
                     lum = 0.299 * px[:, 0] + 0.587 * px[:, 1] + 0.114 * px[:, 2]
-                    lp = max(float(np.percentile(lum, 75)), 0.08)
+                    lp = max(float(np.median(lum)), 1e-6)
                     ao = np.clip(lum / lp, ao_min, 1.02)
                     rgb[valid] = np.clip(face_skin_rgb[None, :] * ao[:, None], 0.0, 1.0)
-                    print(f"  [body] Unified {key} ({int(valid.sum())} px) 1:1 to Face8K {(face_skin_rgb*255).round(1).tolist()}")
-                rgb[m & (rgb.mean(axis=2) <= 0.16)] = face_skin_rgb
+                    print(f"  [body] Matched {key} ({int(valid.sum())} px) to linear anchor {face_skin_rgb.tolist()}")
         elif role == "hair" and src_rgb is not None:
-            chin_tris = (masks_data.get("fm_hh_tris") or []) + (masks_data.get("kept_chin_tris") or [])
+            chin_tris = masks_data.get('chin_skin_tris')
             if chin_tris:
-                m = _rasterize_tris_np(chin_tris, w, h, pad_px=6)
-                skin_px = m & (src_rgb[..., 0] > 0.70) & (src_rgb[..., 1] > 0.55) & (src_rgb[..., 2] > 0.47)
+                skin_px = _rasterize_tris_np(chin_tris, w, h) & ~protected
                 if skin_px.sum() > 30:
                     px = src_rgb[skin_px]
                     lum = 0.299 * px[:, 0] + 0.587 * px[:, 1] + 0.114 * px[:, 2]
-                    lp = max(float(np.percentile(lum, 75)), 0.08)
+                    lp = max(float(np.median(lum)), 1e-6)
                     ao = np.clip(lum / lp, 0.94, 1.01)
                     rgb[skin_px] = np.clip(face_skin_rgb[None, :] * ao[:, None], 0.0, 1.0)
                     print(f"  [hair] Unified under-chin/shared Face_Morph skin ({int(skin_px.sum())} px) 1:1 to Face8K")
@@ -371,13 +374,13 @@ def main():
     configure_cycles(args.samples)
 
     masks_data = None
-    if args.uv_masks and os.path.exists(args.uv_masks):
+    face_skin_rgb = None
+    if args.uv_masks:
         with open(args.uv_masks, "r", encoding="utf-8") as f:
             masks_data = json.load(f)
         print(f"Loaded UV masks from {args.uv_masks}")
-    face_skin_rgb = _sample_face8k_skin_rgb()
-    if face_skin_rgb is not None:
-        print(f"Sampled Face8K lit skin target RGB: {(face_skin_rgb*255).round(1).tolist()}")
+        face_skin_rgb = reviewed_anchor(masks_data)
+        print(f"Reviewed skin target (linear): {face_skin_rgb.tolist()}")
 
     # Discover Body and Hair mesh + primary material by MAX polygon count using that material
     # (prevents picking a secondary mesh like Face_Morph that only has a few hair/neck polys)

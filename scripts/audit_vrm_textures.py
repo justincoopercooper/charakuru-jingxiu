@@ -240,7 +240,7 @@ def main():
         if diff > 14.0:
             issues.append(f"[FAIL G7-SkinMismatch] Face-vs-Neck skin ΔRGB={diff:.1f} > 14.0 (hard fail)!")
     else:
-        print("  [OK] Skin sample skipped (no paired Face8K/BodySkin neck slot)")
+        issues.append('[FAIL G7-MissingSamples] No paired face/neck skin samples; check semantic coverage.')
 
     print("\n[GATE 8] Neck Weight Purity & Duplicate Stump Check")
     if neck_total_verts > 0:
@@ -248,6 +248,8 @@ def main():
         print(f"  BodySkin neck shoulder/arm contam: {neck_shoulder_contam}/{neck_total_verts} ({pct_bad:.1f}%)")
         if pct_bad > 2.0:
             issues.append(f"[FAIL G8-NeckShoulderPull] {pct_bad:.1f}% of Body neck verts carry shoulder/arm weight > 0.08!")
+    else:
+        issues.append('[FAIL G8-MissingSamples] No neck vertices available for weight inspection.')
     if hair_stump_verts > 120:
         issues.append(f"[FAIL G8-DuplicateNeck] HeadHair has {hair_stump_verts} pure-head verts inside Body neck cylinder (> 120)!")
         print(f"  [FAIL] HeadHair pure-head neck-cylinder overlap: {hair_stump_verts} verts")

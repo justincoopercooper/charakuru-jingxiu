@@ -645,14 +645,24 @@ const motionSpecs = [
 
 for (const m of motionSpecs) {
   if (m.path) {
-    try { await fs.access(m.path); } catch { continue; }
+    try { await fs.access(m.path); } catch {
+      fail('Motion-Coverage', `${m.key}: missing required motion ${m.path}`);
+      continue;
+    }
   }
   const gltf = await loadVRM(bytes);
   const vrm = gltf.userData.vrm;
   vrm.scene.updateMatrixWorld(true);
   const polish = installDynamicPolish ? installDynamicPolish(vrm) : null;
-  const { bodyMesh, hairMesh, bodyPrimitives } = findPrimaryMeshes(vrm);
-  if (!bodyMesh) continue;
+  const { bodyMesh, hairMesh, bodyPrimitives, hairPrimitives } = findPrimaryMeshes(vrm);
+  if (!bodyMesh) {
+    fail('Motion-Coverage', `${m.key}: no body mesh`);
+    continue;
+  }
+  const checkHem = ['VRMA_02', 'VRMA_07'].includes(m.key);
+  const frontHem = checkHem && (await inspectSpringChains(gltf, hairPrimitives)).skirt.get('F')?.end;
+  const knee = checkHem && vrm.humanoid.getRawBoneNode('rightLowerLeg');
+  if (checkHem && (!frontHem || !knee)) fail('G5-Coverage', `${m.key}: missing front skirt endpoint or right knee`);
 
   const bPos = bodyMesh.geometry.getAttribute('position');
   const bIdxAttr = bodyMesh.geometry.getIndex();
@@ -795,18 +805,6 @@ for (const m of motionSpecs) {
       if (p999 > worstHairStretch) worstHairStretch = p999;
     }
 
-    // Gate 5: VRMA_02 deep crouch hem check
-    if (m.key === 'VRMA_02' && frameIdx === 55) {
-      const kR = new THREE.Vector3().setFromMatrixPosition(vrm.humanoid.getRawBoneNode('rightLowerLeg').matrixWorld);
-      const sFe = vrm.scene.getObjectByName('Skirt_F_03_CharakitEnd');
-      if (sFe) {
-        const pFe = new THREE.Vector3().setFromMatrixPosition(sFe.matrixWorld);
-        const belowCm = (kR.y - pFe.y) * 100;
-        const fwdCm = (pFe.z - kR.z) * 100;
-        crouchInfo = `crouchHem(belowKnee=${belowCm.toFixed(1)}cm, fwd=${fwdCm.toFixed(1)}cm)`;
-        if (belowCm < -2.0) fail('G5-CrouchUmbrella', `VRMA_02 crouch front hem flipped UP above knees (${belowCm.toFixed(1)}cm)!`);
-      }
-    }
   };
 
   if (!m.path) {
@@ -819,11 +817,27 @@ for (const m of motionSpecs) {
     mixer.clipAction(clip).play();
     const totalF = Math.min(260, Math.max(60, Math.round(clip.duration * 60)));
     const stride = Math.max(8, Math.floor(totalF / 12));
+    let deepest = null, minBelow = Infinity;
     for (let f = 0; f <= totalF; f++) {
       polish?.beforeUpdate();
       mixer.update(1 / 60);
       vrm.update(1 / 60);
       polish?.afterUpdate();
+      // Use the bound chain endpoint, not a rig-specific segment number.
+      if (frontHem && knee) {
+        const k = knee.getWorldPosition(new THREE.Vector3());
+        const hem = frontHem.getWorldPosition(new THREE.Vector3());
+        const thigh = vrm.humanoid.getRawBoneNode('rightUpperLeg').getWorldPosition(new THREE.Vector3());
+        const foot = vrm.humanoid.getRawBoneNode('rightFoot').getWorldPosition(new THREE.Vector3());
+        const flex = k.clone().sub(thigh).angleTo(foot.sub(k));
+        const below = (k.y - hem.y) * 100, fwd = (hem.z - k.z) * 100;
+        if (![flex, below, fwd].every(Number.isFinite)) {
+          fail('G5-Coverage', `${m.key}: invalid knee/hem sample at ${f}`);
+          break;
+        }
+        minBelow = Math.min(minBelow, below);
+        if (!deepest || flex > deepest.flex) deepest = { f, flex, below, fwd };
+      }
       if (f >= 15 && hairChains.length) {
         const hp = new THREE.Vector3().setFromMatrixPosition(vrm.humanoid.getRawBoneNode('hips').matrixWorld);
         for (const ch of hairChains) {
@@ -837,8 +851,11 @@ for (const m of motionSpecs) {
         evalFrame(`${Math.round((100 * f) / totalF)}%`, f);
       }
     }
+    if (deepest) {
+      crouchInfo = `crouchHem(frame=${deepest.f}, belowKnee=${deepest.below.toFixed(1)}cm, fwd=${deepest.fwd.toFixed(1)}cm, minBelow=${minBelow.toFixed(1)}cm)`;
+      if (minBelow < -2.0) fail('G5-CrouchUmbrella', `${m.key} front hem above knee (${minBelow.toFixed(1)}cm)`);
+    }
   }
-
   const avgSwing = swingN ? swingSum / swingN : 0;
   const flareDeltaCm = (maxFlareR - restMaxR) * 100;
   const extra = m.key === 'VRMA_05' ? ` | spinFlare=+${flareDeltaCm.toFixed(1)}cm` :
@@ -864,25 +881,31 @@ for (const m of motionSpecs) {
 // -----------------------------------------------------------------------------
 const texAuditPy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'audit_vrm_textures.py');
 if (existsSync(texAuditPy)) {
-  const pyRes = spawnSync('python', [texAuditPy, vrmPath], { encoding: 'utf-8' });
-  const outTxt = (pyRes.stdout || '') + (pyRes.stderr || '');
-  for (const line of outTxt.split(/\r?\n/)) {
-    if (line.startsWith('__G78_JSON__:')) {
-      try {
-        const parsed = JSON.parse(line.slice('__G78_JSON__:'.length));
-        for (const s of parsed.issues || []) issues.push(s);
-        for (const s of parsed.warnings || []) warnings.push(s);
-      } catch {}
-    } else if (line.trim()) {
-      console.log(line);
+  const pyRes = spawnSync('python', ['-X', 'utf8', texAuditPy, vrmPath], { encoding: 'utf-8' });
+  const marker = '__G78_JSON__:';
+  const lines = (pyRes.stdout || '').split(/\r?\n/);
+  const reports = lines.filter(line => line.startsWith(marker));
+  for (const line of lines) if (line.trim() && !line.startsWith(marker)) console.log(line);
+  if (pyRes.stderr) console.error(pyRes.stderr);
+  try {
+    if (pyRes.error) throw pyRes.error;
+    if (reports.length !== 1) throw Error('expected exactly one texture audit report');
+    const parsed = JSON.parse(reports[0].slice(marker.length));
+    for (const entries of [parsed.issues, parsed.warnings]) {
+      if (!Array.isArray(entries) || entries.some(s => typeof s !== 'string')) throw Error('invalid texture report');
     }
+    if (pyRes.status !== (parsed.issues.length ? 1 : 0)) throw Error(`unexpected exit status ${pyRes.status}`);
+    issues.push(...parsed.issues);
+    warnings.push(...parsed.warnings);
+  } catch (err) {
+    issues.push(`[FAIL G7/G8] ${err.message}`);
   }
 } else {
-  warnings.push('[WARN G7/G8] audit_vrm_textures.py not found; skipping texture/neck hygiene check.');
+  issues.push('[FAIL G7/G8] audit_vrm_textures.py not found');
 }
 
 console.log('\n========================================================================');
-if (issues.length === 0) {
+if (issues.length === 0 && warnings.length === 0) {
   console.log(`ALL 8 AUTOMATED GATES PASSED (${warnings.length} warnings). Ready for X-ray + close-up + full-body browser QA!`);
   process.exit(0);
 } else {
