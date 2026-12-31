@@ -5,9 +5,10 @@
  *   1. xray_neck.png      — 4-panel Look Up 22° layer isolation (ALL / Body / HeadHair+Face / Face)
  *   2. neck_motion_qa.png — 8-panel extreme-angle neck/jaw/chin close-up
  *   3. hands_cuff_qa.png  — 3-panel wrist/sleeve close-up (Rest / Walk / VRMA_03 Peace)
+ *      qa_motion_samples.json records the sampled clip frames and times.
  *
  * Usage:
- *   node scripts/qa_neck_xray.mjs <model.vrm> <out_dir>
+ *   node scripts/qa_neck_xray.mjs <model.vrm> <out_dir> [--cuff-only]
  */
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -16,9 +17,10 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
-const [vrmPath, outDir] = process.argv.slice(2);
-if (!vrmPath || !outDir) {
-  console.error('Usage: node scripts/qa_neck_xray.mjs <model.vrm> <out_dir>');
+const [vrmPath, outDir, ...options] = process.argv.slice(2);
+const cuffOnly = options.includes('--cuff-only');
+if (!vrmPath || !outDir || options.some(option => option !== '--cuff-only')) {
+  console.error('Usage: node scripts/qa_neck_xray.mjs <model.vrm> <out_dir> [--cuff-only]');
   process.exit(1);
 }
 await fs.mkdir(outDir, { recursive: true });
@@ -75,7 +77,7 @@ async function saveBoard(items, cols, rows, outPath) {
   await fs.writeFile(outPath, Buffer.from(b64.split(',')[1], 'base64'));
 }
 
-const data = await page.evaluate(async () => {
+const data = await page.evaluate(async cuffOnly => {
   const THREE = await import('three');
   const { Stage } = await import('/app/three/stage.mjs');
   const { motionClip } = await import('/app/three/late-stage.mjs');
@@ -85,9 +87,10 @@ const data = await page.evaluate(async () => {
   stage.renderer.setAnimationLoop(null);
   stage.setRect({ x: 0, y: 0, w: innerWidth, h: innerHeight });
   const rig = await stage.loadRig({ vrm: '/__qa/model.vrm' });
+  if (!rig.vrm || !rig.action) throw new Error('Stage could not load the VRM humanoid and stock walk');
   stage.useRig(rig);
   stage.ground.visible = false;
-  stage.setOff(false);
+  stage.setOff(true);
   const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
   const point = key => rig.vrm.humanoid.getRawBoneNode(key).getWorldPosition(V());
   const dt = 1 / 60;
@@ -99,8 +102,10 @@ const data = await page.evaluate(async () => {
   }
   function snap(target, camOff) {
     stage.flyTo(target, target.clone().add(V(...camOff)), 0);
-    stage.clock.getDelta = () => 1e-5;
+    stage.clock.getDelta = () => 0;
+    stage.setOff(false);
     stage.frame();
+    stage.setOff(true);
     return stage.renderer.domElement.toDataURL('image/png');
   }
 
@@ -120,80 +125,113 @@ const data = await page.evaluate(async () => {
   const headBone = rig.vrm.humanoid.getNormalizedBoneNode('head');
 
   function poseHead(pitchDeg, yawDeg) {
+    stage.onFrame = null;
     rig.mixer.stopAllAction();
-    rig.vrm.humanoid.resetNormalizedPose();
+    stage.restPose();
     if (neckBone) neckBone.rotation.set(pitchDeg * 0.55 * Math.PI / 180, yawDeg * 0.55 * Math.PI / 180, 0);
     if (headBone) headBone.rotation.set(pitchDeg * 0.45 * Math.PI / 180, yawDeg * 0.45 * Math.PI / 180, 0);
     rig.vrm.update(dt);
+    rig.vrm.springBoneManager?.reset();
   }
 
-  // 1. 4-panel X-ray Look Up 22°
+  function sampleMotion(motion, action, frame) {
+    poseHead(0, 0);
+    action.setLoop(THREE.LoopOnce, 1);
+    action.clampWhenFinished = true;
+    if (motion === 'walk') stage.setMotion('walk');
+    else {
+      action.reset().play();
+      stage.onFrame = delta => rig.mixer.update(delta);
+    }
+    step(frame);
+    const seconds = action.time;
+    const duration = action.getClip().duration;
+    if (!Number.isFinite(seconds) || Math.abs(seconds - frame * dt) > 1e-6) {
+      throw new Error(`${motion} did not reach frame ${frame}: ${seconds}s (clip ${duration}s)`);
+    }
+    return { motion, frame, seconds, duration };
+  }
+  const stamp = ({ frame, seconds }) => `f${frame} (${seconds.toFixed(3)}s)`;
+
   const xray = [];
-  for (const [label, fn] of [
-    ['1. ALL (Look Up 22°)', () => true],
-    ['2. Body ONLY', isBody],
-    ['3. HeadHair + Face ONLY', ms => isHH(ms) || isFace(ms)],
-    ['4. Face ONLY (no HH)', isFace],
-  ]) {
-    setVis(fn);
-    poseHead(-22, 0);
-    xray.push({ label, data: snap(point('neck').add(V(0, 0.04, 0)), [0.22, -0.06, 0.40]) });
-  }
-  setVis(() => true);
-
-  // 2. 8-panel Neck/Chin/Face Motion Close-Up
   const neckQa = [];
-  poseHead(0, 0);
-  step(4);
-  let np = point('neck').add(V(0, 0.04, 0));
-  neckQa.push({ label: '1. Rest 3/4 (Face+Neck)', data: snap(np, [0.22, 0.00, 0.40]) });
-  neckQa.push({ label: '2. Rest Side (Jaw+Neck)', data: snap(np, [0.40, 0.00, 0.06]) });
-  neckQa.push({ label: '3. Rest Low-Up (Chin)', data: snap(np, [0.20, -0.14, 0.36]) });
+  if (!cuffOnly) {
+    // 1. 4-panel X-ray Look Up 22°
+    for (const [label, fn] of [
+      ['1. ALL (Look Up 22°)', () => true],
+      ['2. Body ONLY', isBody],
+      ['3. HeadHair + Face ONLY', ms => isHH(ms) || isFace(ms)],
+      ['4. Face ONLY (no HH)', isFace],
+    ]) {
+      setVis(fn);
+      poseHead(-22, 0);
+      xray.push({ label, data: snap(point('neck').add(V(0, 0.04, 0)), [0.22, -0.06, 0.40]) });
+    }
+    setVis(() => true);
 
-  rig.mixer.stopAllAction();
-  rig.action.reset().play();
-  step(32);
-  neckQa.push({ label: '4. Walk Motion 3/4', data: snap(point('neck').add(V(0, 0.04, 0)), [0.22, 0.00, 0.40]) });
+    // 2. 8-panel Neck/Chin/Face Motion Close-Up
+    poseHead(0, 0);
+    step(4);
+    const np = point('neck').add(V(0, 0.04, 0));
+    neckQa.push({ label: '1. Rest 3/4 (Face+Neck)', data: snap(np, [0.22, 0.00, 0.40]) });
+    neckQa.push({ label: '2. Rest Side (Jaw+Neck)', data: snap(np, [0.40, 0.00, 0.06]) });
+    neckQa.push({ label: '3. Rest Low-Up (Chin)', data: snap(np, [0.20, -0.14, 0.36]) });
 
-  for (const [label, pitch, yaw, off] of [
-    ['5. Look Down 28° (Side)', 28, 0, [0.36, 0.00, 0.16]],
-    ['6. Look Down 28° (3/4)', 28, 0, [0.22, 0.00, 0.40]],
-    ['7. Turn Left 35° (3/4)', 0, 35, [0.24, 0.00, 0.40]],
-    ['8. Look Up 22° (3/4)', -22, 0, [0.22, -0.06, 0.40]],
-  ]) {
-    poseHead(pitch, yaw);
-    neckQa.push({ label, data: snap(point('neck').add(V(0, 0.04, 0)), off) });
+    const sample = sampleMotion('walk', rig.action, 32);
+    neckQa.push({ label: `4. Walk ${stamp(sample)} 3/4`, sample,
+      data: snap(point('neck').add(V(0, 0.04, 0)), [0.22, 0.00, 0.40]) });
+
+    for (const [label, pitch, yaw, off] of [
+      ['5. Look Down 28° (Side)', 28, 0, [0.36, 0.00, 0.16]],
+      ['6. Look Down 28° (3/4)', 28, 0, [0.22, 0.00, 0.40]],
+      ['7. Turn Left 35° (3/4)', 0, 35, [0.24, 0.00, 0.40]],
+      ['8. Look Up 22° (3/4)', -22, 0, [0.22, -0.06, 0.40]],
+    ]) {
+      poseHead(pitch, yaw);
+      neckQa.push({ label, data: snap(point('neck').add(V(0, 0.04, 0)), off) });
+    }
   }
 
   // 3. 3-panel Wrist / Sleeve Cuff Close-Up
   const handsQa = [];
   poseHead(0, 0);
   step(4);
-  handsQa.push({ label: '1. Rest R-Wrist/Cuff', data: snap(point('rightHand'), [-0.04, 0.12, 0.28]) });
+  handsQa.push({ label: '1. Rest R-Wrist/Cuff', sample: { motion: 'rest', frame: null, seconds: null },
+    data: snap(point('rightHand'), [-0.04, 0.12, 0.28]) });
 
-  rig.mixer.stopAllAction();
-  rig.action.reset().play();
-  step(28);
-  handsQa.push({ label: '2. Walk R-Wrist/Cuff', data: snap(point('rightHand'), [-0.14, 0.04, 0.38]) });
+  const walk = sampleMotion('walk', rig.action, 28);
+  handsQa.push({ label: `2. Walk ${stamp(walk)} R-Wrist`, sample: walk,
+    data: snap(point('rightHand'), [-0.14, 0.04, 0.38]) });
 
-  const peaceMotion = PACK_MOTIONS.find(m => /03/.test(m.url || m.file || m.id || ''));
-  const peaceUrl = peaceMotion ? (peaceMotion.url || ('/motions/' + peaceMotion.file)) : '/motions/VRMA_03.vrma';
-  const action = await motionClip(rig, peaceUrl);
-  rig.mixer.stopAllAction();
-  action.reset().play();
-  step(110);
-  handsQa.push({ label: '3. VRMA_03 R-Wrist/Cuff', data: snap(point('rightHand'), [0.02, 0.03, 0.36]) });
+  const peaceUrl = PACK_MOTIONS.find(item => item.id === 'vrma-pack-03')?.url;
+  if (!peaceUrl) throw new Error('VRMA_03 is not registered in the Stage motion pack');
+  const peace = sampleMotion('VRMA_03', await motionClip(rig, peaceUrl), 110);
+  handsQa.push({ label: `3. VRMA_03 ${stamp(peace)}`, sample: peace,
+    data: snap(point('rightHand'), [0.02, 0.03, 0.36]) });
 
   return { xray, neckQa, handsQa };
+}, cuffOnly).catch(async error => {
+  await browser.close();
+  server.close();
+  throw error;
 });
 
 const outXray = path.join(outDir, 'xray_neck.png');
 const outNeck = path.join(outDir, 'neck_motion_qa.png');
 const outHands = path.join(outDir, 'hands_cuff_qa.png');
-await saveBoard(data.xray, 4, 1, outXray);
-await saveBoard(data.neckQa, 4, 2, outNeck);
+const paths = [];
+if (!cuffOnly) {
+  await saveBoard(data.xray, 4, 1, outXray);
+  await saveBoard(data.neckQa, 4, 2, outNeck);
+  paths.push(outXray, outNeck);
+}
 await saveBoard(data.handsQa, 3, 1, outHands);
+const outSamples = path.join(outDir, 'qa_motion_samples.json');
+const samples = items => items.filter(item => item.sample).map(({ label, sample }) => ({ label, ...sample }));
+await fs.writeFile(outSamples, JSON.stringify({ input: path.resolve(vrmPath), fps: 60,
+  neck: samples(data.neckQa), cuffs: samples(data.handsQa) }, null, 2) + '\n');
+paths.push(outHands, outSamples);
 
 await browser.close();
 server.close();
-console.log(`Saved QA boards:\n  ${outXray}\n  ${outNeck}\n  ${outHands}`);
+console.log(`Saved QA outputs:\n  ${paths.join('\n  ')}`);
