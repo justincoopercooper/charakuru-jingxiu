@@ -16,6 +16,7 @@ import io
 import json
 import struct
 import sys
+from functools import lru_cache
 import numpy as np
 from PIL import Image
 
@@ -70,6 +71,60 @@ def decode_material_image(g, b, mat):
         return None
 
 
+def node_world_matrices(nodes):
+    parents = {child: i for i, node in enumerate(nodes) for child in node.get('children', [])}
+
+    @lru_cache(None)
+    def world(i):
+        node = nodes[i]
+        if 'matrix' in node:
+            local = np.asarray(node['matrix'], dtype=float).reshape(4, 4).T
+        else:
+            x, y, z, w = node.get('rotation', (0, 0, 0, 1))
+            local = np.eye(4)
+            local[:3, :3] = np.array([
+                [1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+                [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+                [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)],
+            ]) * node.get('scale', (1, 1, 1))
+            local[:3, 3] = node.get('translation', (0, 0, 0))
+        return world(parents[i]) @ local if i in parents else local
+
+    return world
+
+
+def exposed_neck_faces(pos, tris, neck, head):
+    # Require whole triangles within the exposed neck shaft, above the collar base.
+    axis = head - neck
+    length = np.linalg.norm(axis)
+    if not np.isfinite(length) or length < 1e-6:
+        return tris[:0]
+    offset = pos - neck
+    level = offset @ (axis / length**2)
+    radial = np.linalg.norm(offset - level[:, None] * axis, axis=1)
+    inside = (level > .27) & (level < .78) & (radial < .52 * length)
+    valid = tris[inside[tris].all(axis=1)]
+    a, b, c = pos[valid].transpose(1, 0, 2)
+    return valid[np.linalg.norm(np.cross(b-a, c-a), axis=1) > 1e-12]
+
+
+def sample_base_rgb(img, uv, wrap_s=10497, wrap_t=10497):
+    def coord(x, size, wrap):
+        if wrap == 10497:
+            x = x % 1.0
+        elif wrap == 33648:
+            x = 1.0 - np.abs((x % 2.0) - 1.0)
+        return np.clip(np.floor(x * size), 0, size-1).astype(int)
+
+    # glTF UVs are top-left. Never choose V orientation using a color statistic.
+    return img[coord(uv[:, 1], img.shape[0], wrap_t), coord(uv[:, 0], img.shape[1], wrap_s)]
+
+
+def skin_mismatch(face_rgb, neck_rgb):
+    diff = float(np.abs(np.asarray(face_rgb, dtype=float) - neck_rgb).max())
+    return diff, diff > 14.0
+
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: python audit_vrm_textures.py <model.vrm>")
@@ -88,7 +143,7 @@ def main():
             img_cache[mi] = decode_material_image(g, b, mats[mi]) if 0 <= mi < len(mats) else None
         return img_cache[mi]
 
-    # Resolve humanoid neck/head Y (glTF Y-up)
+    # Use the actual humanoid axis for G7; leave legacy G8 coverage independent.
     hum = g.get("extensions", {}).get("VRMC_vrm", {}).get("humanoid", {}).get("humanBones", {})
     neck_nid = hum.get("neck", {}).get("node")
     head_nid = hum.get("head", {}).get("node")
@@ -97,7 +152,10 @@ def main():
         for ch in nd.get("children", []):
             parent_map[ch] = pi
 
-    def world_y(nid):
+    world = node_world_matrices(nodes)
+    landmarks = (world(neck_nid)[:3, 3], world(head_nid)[:3, 3]) if neck_nid is not None and head_nid is not None else None
+
+    def legacy_world_y(nid):
         y = 0.0
         cur = nid
         while cur is not None:
@@ -105,8 +163,8 @@ def main():
             cur = parent_map.get(cur)
         return y
 
-    neck_y = world_y(neck_nid) if neck_nid is not None else 1.40
-    head_y = world_y(head_nid) if head_nid is not None else 1.48
+    neck_y = legacy_world_y(neck_nid) if neck_nid is not None else 1.40
+    head_y = legacy_world_y(head_nid) if head_nid is not None else 1.48
 
     # Gate 7: Unbaked black texel check + Face vs BodySkin color match
     black_hits = []
@@ -119,7 +177,7 @@ def main():
     body_neck_y_max = -99.0
     hair_stump_verts = 0
 
-    for nd in nodes:
+    for node_id, nd in enumerate(nodes):
         if "mesh" not in nd:
             continue
         mesh = g["meshes"][nd["mesh"]]
@@ -173,22 +231,27 @@ def main():
 
             # (7c + 8a) BodySkin neck sample & shoulder/arm weight check
             if "skin" in low and "body" in low:
-                # Sample actual exposed neck tube (above collar exit: neck_y - 0.008 to head_y - 0.025, tight radius)
-                nmask_s = (ps[:, 1] > neck_y - 0.008) & (ps[:, 1] < head_y - 0.020) & (np.abs(ps[:, 0]) < 0.036)
-                if not nmask_s.any():
-                    nmask_s = (ps[:, 1] > neck_y - 0.035) & (ps[:, 1] < head_y) & (np.abs(ps[:, 0]) < 0.060)
-                if img is not None and nmask_s.any():
-                    H, W, _ = img.shape
-                    nu = us[nmask_s]
-                    px = np.clip((nu[:, 0] % 1.0) * W, 0, W - 1).astype(int)
-                    py = np.clip(((1.0 - (nu[:, 1] % 1.0))) * H, 0, H - 1).astype(int)
-                    # Note: glTF UV origin is top-left (V=0 top); check both flips and pick warmer skin hit (never white collar)
-                    rgb_a = img[np.clip((nu[:, 1] % 1.0) * H, 0, H - 1).astype(int), px]
-                    rgb_b = img[py, px]
-                    rgb = rgb_a if rgb_a.mean() > rgb_b.mean() else rgb_b
-                    valid = (rgb.max(axis=1) > 40) & ((rgb[:, 0].astype(int) - rgb[:, 2].astype(int)) >= 8)
-                    if valid.sum() > 5:
-                        neck_skin_samples.append(rgb[valid])
+                if img is not None and landmarks is not None and prim.get('mode', 4) == 4:
+                    tex = mats[mi]['pbrMetallicRoughness']['baseColorTexture']
+                    transform = tex.get('extensions', {}).get('KHR_texture_transform', {})
+                    uv_key = f"TEXCOORD_{transform.get('texCoord', tex.get('texCoord', 0))}"
+                    if uv_key in attrs:
+                        indices = read_accessor_np(g, b, prim['indices']) if 'indices' in prim else np.arange(len(pos))
+                        surface = pos
+                        if skin_idx is None:
+                            m = world(node_id)
+                            surface = pos @ m[:3, :3].T + m[:3, 3]
+                        # Blender VRM exports skinned POSITION in the bind coordinate system.
+                        selected = exposed_neck_faces(surface, indices.reshape(-1, 3), *landmarks)
+                        if len(selected) >= 6:
+                            coords = read_accessor_np(g, b, attrs[uv_key])[selected].mean(axis=1)
+                            angle = transform.get('rotation', 0)
+                            ca, sa = np.cos(angle), np.sin(angle)
+                            coords = (coords * transform.get('scale', (1, 1))) @ np.array([[ca, sa], [-sa, ca]])
+                            coords += transform.get('offset', (0, 0))
+                            sampler_id = g['textures'][tex['index']].get('sampler')
+                            sampler = g['samplers'][sampler_id] if sampler_id is not None else {}
+                            neck_skin_samples.append(sample_base_rgb(img, coords, sampler.get('wrapS', 10497), sampler.get('wrapT', 10497)))
                 nmask_all = (pos[:, 1] > neck_y - 0.035) & (pos[:, 1] < head_y) & (np.abs(pos[:, 0]) < 0.068)
                 if nmask_all.any():
                     body_neck_y_max = max(body_neck_y_max, float(pos[nmask_all, 1].max()))
@@ -235,9 +298,9 @@ def main():
     if face_skin_samples and neck_skin_samples:
         f_rgb = np.median(np.vstack(face_skin_samples), axis=0)
         n_rgb = np.median(np.vstack(neck_skin_samples), axis=0)
-        diff = float(np.abs(f_rgb - n_rgb).max())
-        print(f"  Face8K median RGB={f_rgb.round(1).tolist()} vs BodySkin neck RGB={n_rgb.round(1).tolist()} (max Δ={diff:.1f})")
-        if diff > 14.0:
+        diff, mismatch = skin_mismatch(f_rgb, n_rgb)
+        print(f"  Face8K median RGB={f_rgb.round(1).tolist()} vs BodySkin neck RGB={n_rgb.round(1).tolist()} (max Δ={diff:.1f}; {sum(map(len, neck_skin_samples))} neck triangles)")
+        if mismatch:
             issues.append(f"[FAIL G7-SkinMismatch] Face-vs-Neck skin ΔRGB={diff:.1f} > 14.0 (hard fail)!")
     else:
         issues.append('[FAIL G7-MissingSamples] No paired face/neck skin samples; check semantic coverage.')
