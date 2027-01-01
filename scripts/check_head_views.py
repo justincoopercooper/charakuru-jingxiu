@@ -52,6 +52,10 @@ def template(folder, master):
     path = folder / 'multiview_report.json'
     raw = path.read_bytes()
     report = json.loads(raw.decode('utf-8-sig'))
+    if not isinstance(report, dict):
+        raise ValueError('Expected a multiview report object')
+    if report.get('preview_only'):
+        raise ValueError('Local previews cannot be used for final review')
     if master.suffix.lower() != '.blend' or Path(report['source_blend']).resolve() != master.resolve():
         raise ValueError('Expected --master to match source_blend')
     if report.get('edits'):
@@ -82,13 +86,15 @@ def template(folder, master):
             raise ValueError(f'Duplicate view: {name}')
         evidence[name] = sha
         metrics = comparison['views'][angle]
-        if any(not isinstance(metrics[k], bool) for k in ('flagged', 'head_profile_flagged')):
+        # The close-up board only measures cardinal views. Oblique comparisons may lack it.
+        profile_flag = metrics.get('head_profile_flagged', False if angle != side else None)
+        if not isinstance(metrics['flagged'], bool) or not isinstance(profile_flag, bool):
             raise ValueError(f'Invalid warning flags for {angle}')
         warnings = views[side]['warnings']
         prefix = '' if angle == side else angle + '.'
         if metrics['flagged'] or angle in flagged:
             warnings[prefix + 'auto_flags'] = ''
-        if metrics['head_profile_flagged']:
+        if profile_flag:
             warnings[prefix + 'head_profile_flagged'] = ''
     for key, name in BOARDS.items():
         evidence[name] = check_png(folder / name, comparison[key])

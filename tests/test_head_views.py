@@ -117,6 +117,11 @@ class HeadViewsTest(unittest.TestCase):
         self.assertIn('left38.auto_flags', data['views']['left']['warnings'])
         self.assertIn('left38.head_profile_flagged', data['views']['left']['warnings'])
         self.check(data, 0)
+        del comparison['views']['left38']['head_profile_flagged']
+        self.report.write_text(json.dumps(self.data), encoding='utf-8')
+        data = self.completed()
+        self.assertIn('left38.auto_flags', data['views']['left']['warnings'])
+        self.check(data, 0)
         (self.root / 'model_left.png').unlink()
         self.check(data)
 
@@ -138,6 +143,7 @@ class HeadViewsTest(unittest.TestCase):
         self.assertFalse(self.check())
 
     def test_invalid_report_or_wrong_source(self):
-        for report in (None, {}, dict(self.data, source_blend='other.blend'), dict(self.data, render_size=512)):
+        for report in (None, {}, dict(self.data, source_blend='other.blend'), dict(self.data, render_size=512),
+                       dict(self.data, preview_only=True)):
             self.report.write_text(json.dumps(report), encoding='utf-8')
             self.assertFalse(self.check())

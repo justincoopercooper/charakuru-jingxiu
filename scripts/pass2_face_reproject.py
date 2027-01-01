@@ -896,7 +896,7 @@ def main():
     orig_rot = cam.rotation_euler.copy()
     rendered = {}
     oblique_pupil_px = {}
-    view_angles = [("front", 0.0), ("left38", -38.0), ("right38", 38.0)]
+    view_angles = [("front", 0.0), ("left38", 38.0), ("right38", -38.0)]
     if job.get("render_profiles", True):
         view_angles.extend([("left90", 90.0), ("right90", -90.0)])
 

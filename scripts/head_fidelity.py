@@ -95,7 +95,7 @@ def verdict(views):
 
     if any(v['status'] == 'FAIL' for v in views.values()):
         return 'FAIL'
-    return 'PASS' if passed('front') and passed('back') and any(map(passed, SIDES)) else 'UNJUDGEABLE'
+    return 'PASS' if all(map(passed, ('front', 'left', 'right', 'back'))) else 'UNJUDGEABLE'
 
 
 def audit(job, base_dir):
@@ -132,10 +132,8 @@ def make_board(job, result, base_dir):
 
     palette = {'PASS': '#77d9a5', 'FAIL': '#ff9292', 'UNJUDGEABLE': '#ffce80'}
     rows = list(result['views'].items())
-    for name, present in (('front', 'front' in result['views']),
-                          ('side', bool(SIDES & result['views'].keys())),
-                          ('back', 'back' in result['views'])):
-        if not present:
+    for name in ('front', 'left', 'right', 'back'):
+        if name not in result['views']:
             rows.append((name, {'status': 'UNJUDGEABLE', 'reason': 'Required view missing'}))
 
     size, row_height, margin = 272, 336, 16

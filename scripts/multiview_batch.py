@@ -19,6 +19,20 @@ VIEWS_DEFAULT = [
     ("right", -90.0),
     ("back", 180.0),
 ]
+OBLIQUES = [("left38", 38.0), ("right38", -38.0)]
+
+
+def select_views(job):
+    if "preview_views" not in job:
+        return VIEWS_DEFAULT + (OBLIQUES if job.get("include_oblique", True) else [])
+    angles = dict(VIEWS_DEFAULT + OBLIQUES, low=0.0, left135=135.0, right135=-135.0)
+    names = job["preview_views"]
+    if (not isinstance(names, list) or not names or
+            any(not isinstance(v, str) or v not in angles for v in names) or len(set(names)) != len(names)):
+        raise ValueError("Expected distinct preview_views from " + ", ".join(angles))
+    if job.get("out_blend"):
+        raise ValueError("Local previews do not save a new master")
+    return [(v, angles[v]) for v in names]
 
 
 def resolve_path(base_dir: Path, p: str) -> Path:
@@ -280,7 +294,9 @@ def render_views(pivot, width, views, out_dir: Path, clay_front: bool = True, ex
         for label, yaw_deg in views:
             ang = math.radians(yaw_deg)
             # Front is -Y, +X right (screen right), +Z up
-            direction = Vector((math.sin(ang), -math.cos(ang), 0.0))
+            tilt = math.radians(-22) if label == "low" else 0.0
+            direction = Vector((math.sin(ang) * math.cos(tilt), -math.cos(ang) * math.cos(tilt),
+                                math.sin(tilt)))
             cam.location = pivot_v + direction * dist
             cam.rotation_euler = (-direction).to_track_quat("-Z", "Y").to_euler()
             out_path = out_dir / f"model_{label}.png"
@@ -327,7 +343,26 @@ def make_view_diff_heatmap(ref_rgb: np.ndarray, mod_rgb: np.ndarray, fg_mask: np
     return heat, err
 
 
-def build_multiview_board(references: dict, rendered: dict, base_dir: Path, out_dir: Path, tile: int = 768):
+def profile_slice(rgba, mask, box=None):
+    if box is not None:
+        x0, y0, x1, y1 = box
+        if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+            raise ValueError("Profile bounds must be normalized [x0,y0,x1,y1]")
+        h, w = mask.shape
+        region = np.s_[round(y0*h):round(y1*h), round(x0*w):round(x1*w)]
+        if not mask[region].any():
+            raise ValueError("Profile box misses the foreground")
+        return rgba[region], mask[region]
+    ys = np.where(mask.any(axis=1))[0]
+    if len(ys) == 0:
+        return rgba, mask
+    y0, y1 = int(ys[0]), int(ys[-1])
+    cut = min(rgba.shape[0], y0 + max(16, int(round((y1 - y0) * 0.42))))
+    return rgba[:cut], mask[:cut]
+
+
+def build_multiview_board(references: dict, rendered: dict, base_dir: Path, out_dir: Path, tile: int = 768,
+                          profile_boxes=None):
     """Build 3-row x N-col board + per-view Ref|Model|RedHeatmap diff board & auto_flags for ALL provided views."""
     order = [
         v for v in ("front", "left", "right", "back", "left38", "right38")
@@ -346,6 +381,10 @@ def build_multiview_board(references: dict, rendered: dict, base_dir: Path, out_
     metrics = {}
     auto_flags = []
     diff_rows = []
+    profiles = {}
+    if profile_boxes is not None and (not isinstance(profile_boxes, dict) or
+                                      set(profile_boxes).difference(dict(VIEWS_DEFAULT))):
+        raise ValueError("Expected profile_boxes keyed by front, left, right or back")
     for ci, vname in enumerate(order):
         x0 = ci * (tile + gap)
         m_rgba = load_image_rgba_topdown(rendered[vname])
@@ -365,6 +404,17 @@ def build_multiview_board(references: dict, rendered: dict, base_dir: Path, out_
             r_mask = foreground_mask(r_rgba)
             r_tile, r_tmask, r_info = fit_on_canvas(r_rgba, r_mask, tile)
             board[0:tile, x0:x0 + tile] = r_tile
+            # Keep only the fitted profile tiles, not a second set of full-resolution frames.
+            if vname in ("front", "left", "right", "back"):
+                boxes = (profile_boxes or {}).get(vname)
+                if boxes is not None and (not isinstance(boxes, dict) or
+                                          not all(isinstance(boxes.get(k), list) for k in ("reference", "model"))):
+                    raise ValueError(f"Provide both reference and model profile boxes for {vname}")
+                profiles[vname] = (
+                    fit_on_canvas(*profile_slice(r_rgba, r_mask, boxes and boxes["reference"]), tile)[:2],
+                    fit_on_canvas(*profile_slice(m_rgba, m_mask, boxes and boxes["model"]), tile)[:2],
+                )
+            del r_rgba, r_mask, m_rgba, m_mask
 
             # Row 2: 50/50 overlay + red (ref-only) / cyan (model-only) silhouette diff highlight
             overlay = 0.5 * r_tile + 0.5 * m_tile
@@ -432,26 +482,8 @@ def build_multiview_board(references: dict, rendered: dict, base_dir: Path, out_
     face_overlay_path = None
     head_rows = []
     overlay_tiles = []
-    for vname in order:
-        ref_rel = references.get(vname)
-        if not ref_rel or vname not in ("front", "left", "right", "back"):
-            continue
-        r_rgba = load_image_rgba_topdown(resolve_path(base_dir, ref_rel))
-        m_rgba = load_image_rgba_topdown(rendered[vname])
-        r_mask = foreground_mask(r_rgba)
-        m_mask = foreground_mask(m_rgba)
-        # Keep only top 42% of each foreground's vertical bounding box (head & face profile)
-        def top_head_slice(rgba, mask):
-            ys = np.where(mask.any(axis=1))[0]
-            if len(ys) == 0:
-                return rgba, mask
-            y0, y1 = int(ys[0]), int(ys[-1])
-            cut = min(rgba.shape[0], y0 + max(16, int(round((y1 - y0) * 0.42))))
-            return rgba[:cut], mask[:cut]
-        rh_rgba, rh_mask = top_head_slice(r_rgba, r_mask)
-        mh_rgba, mh_mask = top_head_slice(m_rgba, m_mask)
-        rt, rtm, _ = fit_on_canvas(rh_rgba, rh_mask, tile)
-        mt, mtm, _ = fit_on_canvas(mh_rgba, mh_mask, tile)
+    for vname, ((rt, rtm), (mt, mtm)) in profiles.items():
+        metrics[vname]["profile_boxes"] = (profile_boxes or {}).get(vname)
         union_h = rtm | mtm
         inter_h = rtm & mtm
         iou_h = round(int(inter_h.sum()) / max(int(union_h.sum()), 1), 4)
@@ -519,6 +551,10 @@ def main():
 
     src_blend = resolve_path(base_dir, job["blend"])
     out_dir = resolve_path(base_dir, job["out_dir"])
+    views = select_views(job)
+    preview = "preview_views" in job
+    if preview and out_dir.exists() and any(out_dir.iterdir()):
+        raise ValueError("Use a new or empty directory for local previews")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     bpy.ops.wm.open_mainfile(filepath=str(src_blend), load_ui=False, use_scripts=False)
@@ -546,24 +582,21 @@ def main():
         pivot, ortho_width, bounds_info = compute_bounds(target_meshes)
         bounds_info["mode"] = "auto_bounds"
 
-    views = list(VIEWS_DEFAULT)
-    if job.get("include_oblique", True):
-        views.extend([("left38", -38.0), ("right38", 38.0)])
-
     rendered = render_views(
         pivot=pivot,
         width=ortho_width,
         views=views,
         out_dir=out_dir,
-        clay_front=bool(job.get("clay_front", True)),
+        clay_front=not preview and bool(job.get("clay_front", True)),
     )
 
-    board_report = build_multiview_board(
+    board_report = None if preview else build_multiview_board(
         references=job.get("references", {}),
         rendered=rendered,
         base_dir=base_dir,
         out_dir=out_dir,
         tile=int(job.get("board_tile", 768)),
+        profile_boxes=job.get("profile_boxes"),
     )
 
     out_blend_str = None
@@ -584,9 +617,11 @@ def main():
         "bounds": bounds_info,
         "edits": edit_report,
         "renders": {k: str(v) for k, v in rendered.items()},
+        "preview_only": preview,
+        "yaw_degrees": dict(views),
         "comparison": board_report,
     }
-    report_path = out_dir / "multiview_report.json"
+    report_path = out_dir / ("preview_report.json" if preview else "multiview_report.json")
     report_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print("MULTIVIEW_BATCH_OK:", report_path)
 
