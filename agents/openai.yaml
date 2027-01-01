@@ -1,4 +1,4 @@
 interface:
   display_name: "Charakuru 精修（charakuru-jingxiu）"
   short_description: "Charakuru 工作台 + 原画级四视图精修 + VRoid 切向闭眼/水密唇腔表情 + <100MB VRM 1.0 交付"
-  default_prompt: "用 $charakuru-jingxiu 保留原高模，按原画精修整脸与五官，展示中性头模等我确认后再在独立副本制作表情。"
+  default_prompt: "用 $charakuru-jingxiu 保留原高模，逐向对照正面、左右侧面和背面的造型与可见五官，展示中性头模等我确认后再在独立副本制作表情。"
