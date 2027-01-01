@@ -13,7 +13,7 @@ description: Charakuru 精修全流程技能（原 charakuru-jianmo）：把 Cha
 
 **已锁版角色快速修复**：复用母版副本、旧失败图与归因，只改最早出错的层。局部补丁无效或无独立写区，就按[局部迭代与发布边界](references/body-rig-vrm.md#局部迭代与发布边界)切换到已定位部件的源结构修复，不重走四关，不以报告代替可执行的修复。只复拍原失败位和保护区，改善才扩检。
 
-**中性头部初修、返修或跨会话接手**时，按[头部返修流程](references/head-repair.md)复用已有四向图与 `views.json`。用 `repair_controller.py plan` 找出回归和持续缺陷，先分清参考冲突与模型误差。实际试修用同一角色的 `begin` / `finish` 记录修法、证据和收益。局部复拍后再决定是否合并。进度说明当前预览、工作台选中版本、已消除的问题和下一个阻塞项。
+**中性头部初修、返修或跨会话接手**时，按[头部返修流程](references/head-repair.md)复用四向图与 `views.json`。用 `repair_controller.py plan` 查回归、待办和 `next_check`。局部缺依据时 `defer` 受影响项，在本轮继续同一关内已获授权、互不依赖的工作。恢复时 `resume`，保留历史次数。实际试修用 `begin` / `finish` 登记。优先用 `preview_diff.py` 看局部变化，用 `reference_consensus.py --cache` 复查共同轮廓。汇报预览、工作台选中版、已消除的问题和待决定项。
 
 ## 新角色开工卡
 
